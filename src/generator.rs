@@ -19,6 +19,8 @@ pub struct State {
     /// Finished builds since chispa started (each `Built with …` / `Failed to build …`).
     pub builds: u64,
     pub last_ok: bool,
+    /// Start time and result of each finished build (start = finish − reported duration).
+    pub history: Vec<(SystemTime, bool)>,
 }
 
 pub struct Generator {
@@ -99,6 +101,30 @@ impl Generator {
         let st = lock.lock().unwrap();
         let (st, t) = cv.wait_timeout_while(st, timeout, |s| s.builds <= after).unwrap();
         (!t.timed_out()).then_some(st.last_ok)
+    }
+
+    /// Waits for a build that started at or after `since` (it saw the change). Returns its result,
+    /// or None on timeout.
+    pub fn wait_covering(&self, since: SystemTime, timeout: Duration) -> Option<bool> {
+        let t = Instant::now();
+        loop {
+            if let Some(&(_, ok)) = self
+                .state
+                .0
+                .lock()
+                .unwrap()
+                .history
+                .iter()
+                .rev()
+                .find(|(start, _)| *start >= since)
+            {
+                return Some(ok);
+            }
+            if t.elapsed() > timeout {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
     /// Stops the watch and its whole process tree.
@@ -193,8 +219,14 @@ fn read(
 ) {
     let (lock, cv) = &**state;
     let mut errors = 0;
+    // When the current build started: its first output line. (Subtracting the reported duration
+    // is too coarse: it rounds to seconds and a quick build would look older than the change.)
+    let mut building_since: Option<SystemTime> = None;
     for l in out.lines().map_while(Result::ok) {
         let t = l.trim();
+        if building_since.is_none() && !t.is_empty() {
+            building_since = Some(SystemTime::now());
+        }
         let done_ok = t.starts_with("Built with build_runner") || t.contains("Succeeded after");
         let done_fail = t.starts_with("Failed to build") || t.contains("Failed after");
         if !done_ok
@@ -211,6 +243,11 @@ fn read(
             let mut st = lock.lock().unwrap();
             st.builds += 1;
             st.last_ok = ok;
+            let start = building_since.take().unwrap_or_else(SystemTime::now);
+            st.history.push((start, ok));
+            if st.history.len() > 50 {
+                st.history.remove(0);
+            }
             cv.notify_all();
             drop(st);
             println!("🧬 [{label}] {t}");

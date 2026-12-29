@@ -20,7 +20,18 @@ pub struct State {
     pending: HashMap<u64, Sender<Value>>,
 }
 
+/// The last lines of the session (app logs, progress, chispa's own events), each with an
+/// increasing id, so an agent reads only what is new (`chispa logs --since <id>`).
+#[derive(Default)]
+pub struct Logs {
+    next: u64,
+    lines: std::collections::VecDeque<(u64, String)>,
+}
+
+const LOG_KEEP: usize = 5000;
+
 pub struct Session {
+    pub logs: Mutex<Logs>,
     stdin: Mutex<ChildStdin>,
     child: Mutex<Child>,
     pub state: Arc<(Mutex<State>, Condvar)>,
@@ -36,14 +47,16 @@ impl Session {
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::piped())
             // Its own process group: the terminal's Ctrl-C reaches only chispa, which then stops
             // flutter cleanly and kills the workers it leaves behind.
             .process_group(0)
             .spawn()
             .map_err(|e| format!("could not launch flutter run: {e}"))?;
         let stdout = child.stdout.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
         let s = Arc::new(Session {
+            logs: Mutex::new(Logs::default()),
             stdin: Mutex::new(child.stdin.take().unwrap()),
             child: Mutex::new(child),
             state: Arc::new((Mutex::new(State::default()), Condvar::new())),
@@ -52,6 +65,15 @@ impl Session {
         });
         let s2 = s.clone();
         std::thread::spawn(move || s2.read(BufReader::new(stdout)));
+        // flutter's stderr carries compile errors of a reload: into the log, where `apply` finds them.
+        let s3 = s.clone();
+        std::thread::spawn(move || {
+            for l in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if !l.trim().is_empty() {
+                    s3.emit(&l);
+                }
+            }
+        });
         Ok(s)
     }
 
@@ -64,7 +86,7 @@ impl Session {
                 .flatten()
             else {
                 if !line.trim().is_empty() {
-                    println!("{line}");
+                    self.emit(&line);
                 }
                 continue;
             };
@@ -91,10 +113,13 @@ impl Session {
                     }
                     "app.progress" => {
                         if let Some(msg) = p["message"].as_str().filter(|m| !m.starts_with("Syncing")) {
-                            println!("⏱  {t:6.1}s  {msg}");
+                            self.emit(&format!("⏱  {t:6.1}s  {msg}"));
                         }
                     }
-                    "app.log" => println!("{}", p["log"].as_str().unwrap_or("")),
+                    "app.log" => {
+                        drop(st);
+                        self.emit(p["log"].as_str().unwrap_or(""));
+                    }
                     _ => {}
                 }
             }
@@ -102,6 +127,32 @@ impl Session {
         let mut st = lock.lock().unwrap();
         st.stopped = true;
         cv.notify_all();
+    }
+
+    /// Prints a line and keeps it in the log buffer.
+    pub fn emit(&self, line: &str) {
+        println!("{line}");
+        let mut l = self.logs.lock().unwrap();
+        let id = l.next;
+        l.next += 1;
+        l.lines.push_back((id, line.to_string()));
+        if l.lines.len() > LOG_KEEP {
+            l.lines.pop_front();
+        }
+    }
+
+    /// The next id to be assigned: a cursor for "everything after now".
+    pub fn log_cursor(&self) -> u64 {
+        self.logs.lock().unwrap().next
+    }
+
+    /// Lines with id >= `since`, and the next cursor.
+    pub fn logs_since(&self, since: u64) -> (Vec<(u64, String)>, u64) {
+        let l = self.logs.lock().unwrap();
+        (
+            l.lines.iter().filter(|(i, _)| *i >= since).cloned().collect(),
+            l.next,
+        )
     }
 
     /// Waits for `app.started` (true) or for the process to die (false).

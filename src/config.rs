@@ -88,6 +88,12 @@ pub fn load(repo: &Path) -> Result<(Config, String), String> {
     Ok((Config::default(), "defaults (no chispa.toml)".into()))
 }
 
+/// Whether the repo has its own settings (a `chispa.toml` or a `[projects."<repo>"]` table), as
+/// opposed to the defaults.
+pub fn found(repo: &Path) -> bool {
+    load(repo).is_ok_and(|(_, from)| !from.starts_with("defaults"))
+}
+
 pub fn user_config_file() -> PathBuf {
     let base = std::env::var("XDG_CONFIG_HOME")
         .map(PathBuf::from)

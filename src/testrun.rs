@@ -90,10 +90,70 @@ pub fn leaf_tests(test_dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-pub fn run(repo: &Path, cfg: &Config, cache: &Path, all: bool) -> Result<Outcome, String> {
+/// What a scoped check covers: the files changed since a reference point (the caller's full gate)
+/// and test files that must run whatever changed (the ones that were red there). With a scope the
+/// saved state is neither read nor written: the caller owns the reference point.
+#[derive(Debug)]
+pub struct Scope {
+    pub changed: Vec<PathBuf>,
+    pub extra_tests: Vec<PathBuf>,
+}
+
+impl Scope {
+    /// Reads two lists of repo-relative paths, one per line. Only existing `.dart` files are
+    /// accepted: a deleted file or a non-Dart input (assets, fixtures, pubspec) cannot be traced
+    /// through imports, so the caller has to run its full gate instead.
+    pub fn from_files(repo: &Path, changed: &Path, extra: Option<&Path>) -> Result<Scope, String> {
+        let read = |f: &Path| -> Result<Vec<PathBuf>, String> {
+            let text = fs::read_to_string(f).map_err(|e| format!("{}: {e}", f.display()))?;
+            let mut out = Vec::new();
+            for l in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                let p = repo.join(l);
+                if !l.ends_with(".dart") {
+                    return Err(format!("{l}: not a Dart file, a scoped check cannot cover it"));
+                }
+                if !p.is_file() {
+                    return Err(format!("{l}: does not exist, a scoped check cannot trace it"));
+                }
+                out.push(imports::normalize(&p));
+            }
+            Ok(out)
+        };
+        Ok(Scope {
+            changed: read(changed)?,
+            extra_tests: match extra {
+                Some(e) => read(e)?,
+                None => Vec::new(),
+            },
+        })
+    }
+}
+
+pub fn run_scoped(
+    repo: &Path,
+    cfg: &Config,
+    cache: &Path,
+    all: bool,
+    scope: Option<&Scope>,
+) -> Result<Outcome, String> {
     let t0 = Instant::now();
     let test_dir = repo.join("test");
-    let state_file = cache.join("tests-state.json");
+    // One state per branch: switching back to a branch compares against its own last run, not
+    // against whatever branch ran last.
+    let branch = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .replace(['/', ' ', '\\'], "_")
+        })
+        .unwrap_or_else(|| "none".into());
+    let state_file = cache.join(format!("tests-state-{branch}.json"));
     let leaves = leaf_tests(&test_dir);
     let mut dirs = vec![repo.join("lib"), test_dir.clone()];
     dirs.extend(local_package_libs(repo));
@@ -121,7 +181,21 @@ pub fn run(repo: &Path, cfg: &Config, cache: &Path, all: bool) -> Result<Outcome
         })
         .collect();
 
-    let affected: Vec<PathBuf> = if all || prev["global"].as_str() != Some(&global) {
+    let affected: Vec<PathBuf> = if all {
+        leaves.clone()
+    } else if let Some(sc) = scope {
+        for t in &sc.extra_tests {
+            if !leaves.contains(t) {
+                return Err(format!("{}: not a test file of this repo", t.display()));
+            }
+        }
+        let deps = graph.dependents(&sc.changed);
+        leaves
+            .iter()
+            .filter(|l| deps.contains(*l) || sc.extra_tests.contains(l))
+            .cloned()
+            .collect()
+    } else if prev["global"].as_str() != Some(&global) {
         leaves.clone()
     } else {
         let old: HashMap<String, String> = prev["sigs"]
@@ -160,7 +234,7 @@ pub fn run(repo: &Path, cfg: &Config, cache: &Path, all: bool) -> Result<Outcome
             .cloned()
             .collect()
     };
-    println!(
+    crate::say!(
         "🧪 tests: {} of {} test files affected{}",
         affected.len(),
         leaves.len(),
@@ -171,7 +245,9 @@ pub fn run(repo: &Path, cfg: &Config, cache: &Path, all: bool) -> Result<Outcome
         }
     );
     if affected.is_empty() {
-        save_state(&state_file, &global, &sigs, &[]);
+        if scope.is_none() {
+            save_state(&state_file, &global, &sigs, &[]);
+        }
         return Ok(Outcome {
             ran_files: 0,
             total_files: leaves.len(),
@@ -186,7 +262,7 @@ pub fn run(repo: &Path, cfg: &Config, cache: &Path, all: bool) -> Result<Outcome
     if affected.len() == leaves.len()
         && let Some(cmd) = cfg.test_full_command.as_deref().filter(|c| !c.trim().is_empty())
     {
-        println!("   every test is affected: running `{cmd}`");
+        crate::say!("   every test is affected: running `{cmd}`");
         let ok = std::process::Command::new("sh")
             .args(["-c", cmd])
             .current_dir(repo)
@@ -197,7 +273,9 @@ pub fn run(repo: &Path, cfg: &Config, cache: &Path, all: bool) -> Result<Outcome
         } else {
             leaves.iter().map(|l| l.display().to_string()).collect()
         };
-        save_state(&state_file, &global, &sigs, &failing);
+        if scope.is_none() {
+            save_state(&state_file, &global, &sigs, &failing);
+        }
         return Ok(Outcome {
             ran_files: leaves.len(),
             total_files: leaves.len(),
@@ -258,6 +336,9 @@ pub fn run(repo: &Path, cfg: &Config, cache: &Path, all: bool) -> Result<Outcome
     let (mut passed, mut skipped) = (0, 0);
     let mut failing_files = Vec::new();
     let compile_failed = per_file.contains_key("<compile>");
+    if let Some(c) = per_file.get("<compile>") {
+        failed.extend(c.failures.iter().cloned());
+    }
     for r in &rels {
         let st = per_file.get(r);
         // A file with no reported tests counts as green only if every shard compiled and finished.
@@ -271,7 +352,9 @@ pub fn run(repo: &Path, cfg: &Config, cache: &Path, all: bool) -> Result<Outcome
             failing_files.push(format!("{}", repo.join(r).display()));
         }
     }
-    save_state(&state_file, &global, &sigs, &failing_files);
+    if scope.is_none() {
+        save_state(&state_file, &global, &sigs, &failing_files);
+    }
     Ok(Outcome {
         ran_files: affected.len(),
         total_files: leaves.len(),
@@ -389,7 +472,7 @@ fn run_shards(
                 if t.elapsed().as_secs() >= next {
                     next += 15;
                     let n = done_count.load(std::sync::atomic::Ordering::Relaxed);
-                    println!("   … {n} tests done ({:.0} s)", t.elapsed().as_secs_f64());
+                    crate::say!("   … {n} tests done ({:.0} s)", t.elapsed().as_secs_f64());
                 }
             }
         })
@@ -445,8 +528,10 @@ fn read_json(
                     // `loading …`: a compile error fails everything in this shard.
                     if result != "success" {
                         let msg = errors.get(&id).cloned().unwrap_or_default();
-                        println!("🔴 {name}\n{}", indent(&msg));
-                        map.entry("<compile>".into()).or_default().failed += 1;
+                        crate::say!("🔴 {name}\n{}", indent(&msg));
+                        let e = map.entry("<compile>".into()).or_default();
+                        e.failed += 1;
+                        e.failures.push(format!("{name}\n{}", indent(&msg)));
                     }
                     continue;
                 }
@@ -503,5 +588,75 @@ mod tests {
         fs::write(t.join("a/helper.dart"), "").unwrap();
         let leaves = leaf_tests(&t);
         assert_eq!(leaves, vec![t.join("a/a_test.dart")]);
+    }
+
+    fn repo_chico() -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        fs::create_dir_all(r.join("lib")).unwrap();
+        fs::create_dir_all(r.join("test")).unwrap();
+        fs::write(r.join("lib/a.dart"), "class A {}").unwrap();
+        fs::write(r.join("lib/b.dart"), "class B {}").unwrap();
+        fs::write(r.join("assets.json"), "{}").unwrap();
+        fs::write(
+            r.join("test/a_test.dart"),
+            "import 'package:flutter_test/flutter_test.dart';\nimport '../lib/a.dart';\nvoid main() {}",
+        )
+        .unwrap();
+        d
+    }
+
+    #[test]
+    fn a_scope_only_takes_existing_dart_files() {
+        let d = repo_chico();
+        let r = d.path();
+        let list = r.join("changed.txt");
+        fs::write(&list, "lib/a.dart\n\n").unwrap();
+        let s = Scope::from_files(r, &list, None).unwrap();
+        assert_eq!(s.changed, vec![r.join("lib/a.dart")]);
+        fs::write(&list, "assets.json\n").unwrap();
+        assert!(
+            Scope::from_files(r, &list, None)
+                .unwrap_err()
+                .contains("not a Dart file")
+        );
+        fs::write(&list, "lib/gone.dart\n").unwrap();
+        assert!(
+            Scope::from_files(r, &list, None)
+                .unwrap_err()
+                .contains("does not exist")
+        );
+    }
+
+    #[test]
+    fn a_scoped_run_with_nothing_affected_runs_nothing_and_keeps_no_state() {
+        let d = repo_chico();
+        let r = d.path();
+        let cache = r.join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        let scope = Scope {
+            changed: vec![r.join("lib/b.dart")],
+            extra_tests: vec![],
+        };
+        let out = run_scoped(r, &Config::default(), &cache, false, Some(&scope)).unwrap();
+        assert!(out.ok);
+        assert_eq!((out.ran_files, out.total_files), (0, 1));
+        assert!(!cache.join("tests-state.json").exists());
+    }
+
+    #[test]
+    fn a_scoped_run_rejects_an_extra_test_that_is_not_a_leaf() {
+        let d = repo_chico();
+        let r = d.path();
+        let cache = r.join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        let scope = Scope {
+            changed: vec![],
+            extra_tests: vec![r.join("lib/a.dart")],
+        };
+        let e = run_scoped(r, &Config::default(), &cache, false, Some(&scope))
+            .err()
+            .unwrap();
+        assert!(e.contains("not a test file"), "{e}");
     }
 }

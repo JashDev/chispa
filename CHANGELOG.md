@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.3.0
+
+Built for coding agents.
+
+- `--json` on every command: one JSON object on stdout.
+- `chispa up` / `down`: the app session in the background, logging to the cache; `up` returns once
+  the app is up, with device and launch time. `chispa status` and `chispa logs --since <cursor>`
+  (a buffer of the last 5,000 lines, including flutter's stderr).
+- `chispa apply`: after a batch of edits, finds what changed by content, waits for `build_runner`
+  when needed, picks hot reload or restart, and reports compile errors and the analyzer's
+  diagnostics of the changed files.
+- `chispa mcp`: an MCP server with `chispa_up`, `chispa_apply`, `chispa_check`, `chispa_logs`,
+  `chispa_status`, `chispa_restart`, `chispa_down`.
+- Cached binaries are shared by every clone of a project (`<cache>/apps`), saved atomically, 6 per
+  platform. The native fingerprint now includes the `flutter run` arguments (a flavor change used to
+  reuse the wrong binary).
+- One device per session (lock files); when every booted simulator is taken, a free one is booted.
+- `chispa check`: test state per branch; `--changed` / `--also-tests` / `--require-config` for a
+  caller's gate (scoped mode).
+
 ## 0.2.0
 
 - `chispa check`: the repo's guardrails (`check_commands`), a warm analyzer and only the affected
