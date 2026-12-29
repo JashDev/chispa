@@ -41,8 +41,12 @@ pub struct Config {
     /// `chispa check`: lowest severity that fails: `error`, `warning` (default, like
     /// `dart analyze`) or `info` (like `dart analyze --fatal-infos`).
     pub analyze_fatal: Option<String>,
-    /// `chispa check`: parallel `flutter test` processes when many tests are affected. Default 1.
+    /// `chispa check`: parallel `flutter test` processes when many tests are affected. Default: by
+    /// memory (≥ 30 GB: 6 · ≥ 22 GB: 4 · ≥ 14 GB: 2 · less: 1), so each machine uses what it can.
     pub test_shards: Option<usize>,
+    /// `chispa check`: the branch to compare with when there is no previous run on this branch (or
+    /// with `--base`). Default: the first of `origin/main`, `main`, `origin/master`, `master`.
+    pub base_branch: Option<String>,
     /// `chispa check`: when every test is affected, run this (through `sh -c`) instead of chispa's
     /// own runner, e.g. a repo script that shards with a pre-compiled kernel. Exit 0 = all green.
     pub test_full_command: Option<String>,
@@ -195,8 +199,9 @@ pub const TEMPLATE: &str = r#"# chispa.toml — every key is optional.
 # check_commands = ["make lint-custom"]
 # analyze = ["lib", "test"]
 # analyze_fatal = "info"        # error | warning (default) | info
-# test_shards = 4
+# test_shards = 4                  # default: by memory (≥30 GB 6, ≥22 GB 4, ≥14 GB 2, else 1)
 # test_full_command = "make test"   # used when every test is affected
+# base_branch = "origin/main"       # compared with when there is no previous run (or --base)
 
 # Command overrides (default: fvm when .fvmrc exists and fvm is installed).
 # flutter = ["fvm", "flutter"]

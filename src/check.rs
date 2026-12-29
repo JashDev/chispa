@@ -15,6 +15,8 @@ pub struct Options {
     /// A scoped check (`--changed`): an infrastructure failure is an error, not a red row, so the
     /// caller can fall back to its full gate instead of asking someone to fix a non-issue.
     pub scope: Option<testrun::Scope>,
+    /// `--base [ref]`: compare with the base branch even if this branch has a previous run.
+    pub base: Option<String>,
 }
 
 pub fn run(repo: &Path, cfg: &Config, o: &Options) -> Result<bool, String> {
@@ -65,7 +67,7 @@ pub fn run(repo: &Path, cfg: &Config, o: &Options) -> Result<bool, String> {
     }
 
     if o.tests {
-        let r = testrun::run_scoped(repo, cfg, &cache, o.all, o.scope.as_ref())?;
+        let r = testrun::run_scoped(repo, cfg, &cache, o.all, o.scope.as_ref(), o.base.as_deref())?;
         for f in &r.failed {
             crate::say!("🔴 {f}");
             failures.push(json!({ "kind": "test", "detail": f }));

@@ -135,6 +135,7 @@ pub fn run_scoped(
     cache: &Path,
     all: bool,
     scope: Option<&Scope>,
+    base: Option<&str>,
 ) -> Result<Outcome, String> {
     let t0 = Instant::now();
     let test_dir = repo.join("test");
@@ -195,8 +196,32 @@ pub fn run_scoped(
             .filter(|l| deps.contains(*l) || sc.extra_tests.contains(l))
             .cloned()
             .collect()
-    } else if prev["global"].as_str() != Some(&global) {
-        leaves.clone()
+    } else if base.is_some() || prev["global"].as_str() != Some(&global) {
+        // No usable previous run on this branch (or `--base`): compare with the base branch instead
+        // of running everything. What the branch changed since it left the base, plus what is not
+        // committed yet, traced to its tests; the base itself is trusted to be green.
+        match git_changes(repo, cfg, base) {
+            Some(g) if g.test_wide.is_none() => {
+                crate::say!(
+                    "🧪 compared with {} (merge base {}): {} Dart file(s) changed",
+                    g.base,
+                    &g.merge_base[..g.merge_base.len().min(9)],
+                    g.files.len()
+                );
+                let deps = graph.dependents(&g.files);
+                leaves.iter().filter(|l| deps.contains(*l)).cloned().collect()
+            }
+            Some(g) => {
+                crate::say!(
+                    "🧪 {} changes {} since {}: every test",
+                    g.test_wide.unwrap_or_default(),
+                    "an input of every test",
+                    g.base
+                );
+                leaves.clone()
+            }
+            None => leaves.clone(),
+        }
     } else {
         let old: HashMap<String, String> = prev["sigs"]
             .as_object()
@@ -326,11 +351,20 @@ pub fn run_scoped(
     fs::write(&entry, src).map_err(|e| e.to_string())?;
 
     let shards = if affected.len() >= 150 && !home_flutter_settings() {
-        cfg.test_shards.unwrap_or(1).max(1)
+        cfg.test_shards.unwrap_or_else(auto_shards).max(1)
     } else {
         1
     };
+    let build_dirs: Vec<String> = if shards > 1 {
+        (0..shards).map(|i| format!("build/chispa-shard{i}")).collect()
+    } else {
+        vec!["build".into()]
+    };
+    seed_compile_cache(repo, &build_dirs);
     let (per_file, compiled_all) = run_shards(repo, cfg, cache, &entry, shards)?;
+    if compiled_all {
+        keep_compile_cache(repo, &build_dirs);
+    }
 
     let mut failed = Vec::new();
     let (mut passed, mut skipped) = (0, 0);
@@ -385,6 +419,192 @@ fn local_package_libs(repo: &Path) -> Vec<PathBuf> {
         })
         .filter(|d| d.starts_with(repo) && d != &repo.join("lib"))
         .collect()
+}
+
+struct GitChanges {
+    base: String,
+    merge_base: String,
+    /// Dart files changed since the merge base (committed or not) and untracked ones.
+    files: Vec<PathBuf>,
+    /// A changed file that every test depends on (`pubspec.lock`, a test config, a fixture…).
+    test_wide: Option<String>,
+}
+
+fn git(repo: &Path, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// The base branch: `--base <ref>`, else `base_branch` from the config, else the first of
+/// `origin/main`, `main`, `origin/master`, `master` that exists.
+fn git_changes(repo: &Path, cfg: &Config, base: Option<&str>) -> Option<GitChanges> {
+    let explicit = base
+        .filter(|b| !b.is_empty())
+        .map(String::from)
+        .or_else(|| cfg.base_branch.clone());
+    let candidates: Vec<String> = match explicit {
+        Some(b) => vec![b],
+        None => ["origin/main", "main", "origin/master", "master"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+    };
+    let base = candidates
+        .into_iter()
+        .find(|b| git(repo, &["rev-parse", "--verify", "--quiet", b]).is_some())?;
+    let merge_base = git(repo, &["merge-base", "HEAD", &base])?;
+    let mut names: Vec<String> = git(repo, &["diff", "--name-only", &merge_base])?
+        .lines()
+        .map(String::from)
+        .collect();
+    names.extend(
+        git(repo, &["ls-files", "--others", "--exclude-standard"])
+            .unwrap_or_default()
+            .lines()
+            .map(String::from),
+    );
+    let test_wide = names
+        .iter()
+        .find(|n| {
+            matches!(n.as_str(), "pubspec.lock" | "pubspec.yaml" | ".fvmrc")
+                || n.ends_with("flutter_test_config.dart")
+                || (n.starts_with("test/") && !n.ends_with(".dart"))
+        })
+        .cloned();
+    let files = names
+        .iter()
+        .filter(|n| n.ends_with(".dart"))
+        .map(|n| imports::normalize(&repo.join(n)))
+        .collect();
+    Some(GitChanges {
+        base,
+        merge_base,
+        files,
+        test_wide,
+    })
+}
+
+/// Parallel `flutter test` processes by memory, like the repos that shard by hand: each takes
+/// ~2.7 GB and the editor needs its own. ≥ 30 GB: 6 · ≥ 22 GB: 4 · ≥ 14 GB: 2 · less: 1.
+pub fn auto_shards() -> usize {
+    let gb = memory_gb();
+    if gb >= 30 {
+        6
+    } else if gb >= 22 {
+        4
+    } else if gb >= 14 {
+        2
+    } else {
+        1
+    }
+}
+
+fn memory_gb() -> u64 {
+    if let Ok(o) = std::process::Command::new("sysctl")
+        .args(["-n", "hw.memsize"])
+        .output()
+        && let Ok(b) = String::from_utf8_lossy(&o.stdout).trim().parse::<u64>()
+    {
+        return b / 1_073_741_824;
+    }
+    fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|m| m.lines().find(|l| l.starts_with("MemTotal:")).map(String::from))
+        .and_then(|l| l.split_whitespace().nth(1).and_then(|kb| kb.parse::<u64>().ok()))
+        .map(|kb| kb / 1_048_576)
+        .unwrap_or(0)
+}
+
+/// `flutter test` compiles everything the tests import, incrementally from
+/// `<build-dir>/test_cache/<build-dir>/*.cache.dill.track.dill`. The first run in a build dir (a new
+/// shard, a fresh clone) compiles from zero: minutes on a large app. chispa seeds an empty one from
+/// any compiled kernel of the project (another shard, the repo's own `build/test_cache`, or the
+/// copy chispa keeps for every clone) — the incremental compiler only redoes what differs.
+fn dill_in(repo: &Path, build_dir: &str) -> Option<PathBuf> {
+    let dir = repo.join(build_dir).join("test_cache").join(build_dir);
+    fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.to_string_lossy().ends_with(".cache.dill.track.dill"))
+        .max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok())
+}
+
+fn store_dir(repo: &Path) -> PathBuf {
+    let name = fs::read_to_string(repo.join("pubspec.yaml"))
+        .ok()
+        .and_then(|p| {
+            p.lines()
+                .find_map(|l| l.strip_prefix("name:").map(|n| n.trim().to_string()))
+        })
+        .unwrap_or_else(|| "project".into());
+    crate::paths::cache_base().join("test-kernels").join(name)
+}
+
+fn newest(paths: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    paths
+        .into_iter()
+        .filter(|p| p.is_file())
+        .max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok())
+}
+
+fn seed_compile_cache(repo: &Path, build_dirs: &[String]) {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(rd) = fs::read_dir(repo.join("build")) {
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            if n.starts_with("shard") || n.starts_with("chispa-shard") {
+                candidates.extend(dill_in(repo, &format!("build/{n}")));
+            }
+        }
+    }
+    candidates.extend(dill_in(repo, "build"));
+    if let Ok(rd) = fs::read_dir(store_dir(repo)) {
+        candidates.extend(rd.flatten().map(|e| e.path()));
+    }
+    let Some(source) = newest(candidates) else { return };
+    let mut seeded = 0;
+    for bd in build_dirs {
+        if dill_in(repo, bd).is_some() {
+            continue;
+        }
+        let dest_dir = repo.join(bd).join("test_cache").join(bd);
+        let _ = fs::create_dir_all(&dest_dir);
+        if crate::paths::clone_into(&source, &dest_dir) {
+            seeded += 1;
+        }
+    }
+    if seeded > 0 {
+        crate::say!(
+            "🧠 seeded the test compile cache of {seeded} build dir(s) from {}",
+            source.display()
+        );
+    }
+}
+
+/// After a run that compiled, keep the newest kernel for every clone of the project.
+fn keep_compile_cache(repo: &Path, build_dirs: &[String]) {
+    let Some(src) = newest(build_dirs.iter().filter_map(|bd| dill_in(repo, bd))) else {
+        return;
+    };
+    let store = store_dir(repo);
+    let _ = fs::create_dir_all(&store);
+    let tmp = store.join(format!(".tmp-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let _ = fs::create_dir_all(&tmp);
+    if crate::paths::clone_into(&src, &tmp)
+        && let Some(name) = src.file_name()
+    {
+        let _ = fs::rename(tmp.join(name), store.join(name));
+    }
+    let _ = fs::remove_dir_all(&tmp);
 }
 
 fn save_state(file: &Path, global: &str, sigs: &BTreeMap<String, String>, failing: &[String]) {
@@ -638,7 +858,7 @@ mod tests {
             changed: vec![r.join("lib/b.dart")],
             extra_tests: vec![],
         };
-        let out = run_scoped(r, &Config::default(), &cache, false, Some(&scope)).unwrap();
+        let out = run_scoped(r, &Config::default(), &cache, false, Some(&scope), None).unwrap();
         assert!(out.ok);
         assert_eq!((out.ran_files, out.total_files), (0, 1));
         assert!(!cache.join("tests-state.json").exists());
@@ -654,9 +874,54 @@ mod tests {
             changed: vec![],
             extra_tests: vec![r.join("lib/a.dart")],
         };
-        let e = run_scoped(r, &Config::default(), &cache, false, Some(&scope))
+        let e = run_scoped(r, &Config::default(), &cache, false, Some(&scope), None)
             .err()
             .unwrap();
         assert!(e.contains("not a test file"), "{e}");
+    }
+
+    #[test]
+    fn git_baseline_finds_branch_and_uncommitted_changes() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        let g = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(r)
+                .args(args)
+                .output()
+                .unwrap();
+        };
+        g(&["init", "-q", "-b", "main"]);
+        g(&["config", "user.email", "t@t"]);
+        g(&["config", "user.name", "t"]);
+        fs::create_dir_all(r.join("lib")).unwrap();
+        fs::write(r.join("lib/a.dart"), "class A {}").unwrap();
+        fs::write(r.join("lib/b.dart"), "class B {}").unwrap();
+        fs::write(r.join("pubspec.lock"), "x").unwrap();
+        g(&["add", "-A"]);
+        g(&["commit", "-qm", "base"]);
+        g(&["checkout", "-qb", "feature"]);
+        fs::write(r.join("lib/a.dart"), "class A { int x = 1; }").unwrap();
+        g(&["commit", "-qam", "change a"]);
+        fs::write(r.join("lib/c.dart"), "class C {}").unwrap(); // untracked
+        let ch = git_changes(r, &Config::default(), None).unwrap();
+        assert_eq!(ch.base, "main");
+        assert!(ch.test_wide.is_none());
+        let mut names: Vec<String> = ch
+            .files
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["a.dart", "c.dart"]);
+        fs::write(r.join("pubspec.lock"), "y").unwrap();
+        assert_eq!(
+            git_changes(r, &Config::default(), None)
+                .unwrap()
+                .test_wide
+                .as_deref(),
+            Some("pubspec.lock")
+        );
     }
 }
