@@ -74,8 +74,17 @@ that can see your change. The repo's full gate (CI, a pre-push hook) stays what 
 ## Install
 
 ```bash
-cargo install --git https://github.com/JashDev/chispa
+brew install JashDev/tap/chispa                    # macOS and Linux
 ```
+
+Or download the archive for your platform from [Releases](https://github.com/JashDev/chispa/releases)
+(macOS universal, Linux x86_64 and arm64) and put `chispa` on your PATH:
+
+```bash
+curl -fsSL https://github.com/JashDev/chispa/releases/latest/download/chispa-v0.2.0-macos-universal.tar.gz | tar -xz
+```
+
+From source: `cargo install --git https://github.com/JashDev/chispa`.
 
 Requirements: Flutter (or [fvm](https://fvm.app), picked automatically when the repo has
 `.fvmrc`), Xcode for iOS, the Android SDK for Android. macOS and Linux.
@@ -143,6 +152,14 @@ flutter_args = ["--flavor", "dev"]
   state another test sets, may need `--all`. Only the test dir's root `flutter_test_config.dart` is
   applied to the affected-tests entry.
 - A branch switch is automatic, not faster: regenerating many files costs what it costs.
+
+## Releasing
+
+1. Bump `version` in `Cargo.toml` and add a `CHANGELOG.md` entry; push to `main` and wait for CI.
+2. `git tag -a vX.Y.Z -m "chispa X.Y.Z" && git push origin vX.Y.Z`: the Release workflow builds the
+   binaries and publishes them with `SHA256SUMS`.
+3. In [JashDev/homebrew-tap](https://github.com/JashDev/homebrew-tap), update `version`, the URLs and
+   the three `sha256` in `Formula/chispa.rb` from `SHA256SUMS`.
 
 ## License
 
