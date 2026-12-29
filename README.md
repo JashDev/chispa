@@ -142,13 +142,52 @@ Or download the archive for your platform from [Releases](https://github.com/Jas
 (macOS universal, Linux x86_64 and arm64) and put `chispa` on your PATH:
 
 ```bash
-curl -fsSL https://github.com/JashDev/chispa/releases/download/v0.2.0/chispa-v0.2.0-macos-universal.tar.gz | tar -xz
+curl -fsSL https://github.com/JashDev/chispa/releases/download/v0.3.1/chispa-v0.3.1-macos-universal.tar.gz | tar -xz
 ```
 
 From source: `cargo install --git https://github.com/JashDev/chispa`.
 
 Requirements: Flutter (or [fvm](https://fvm.app), picked automatically when the repo has
 `.fvmrc`), Xcode for iOS, the Android SDK for Android. macOS and Linux.
+
+### If you already installed it from the repo
+
+A copy from `cargo install` or a downloaded binary can come before Homebrew's on your PATH and keep
+running an old version. To switch:
+
+1. In each project where you use chispa, stop what the old version left running:
+
+   ```bash
+   chispa stop                 # the app session
+   chispa check --stop         # the background analyzer (0.2.0 and later)
+   ```
+
+   "no chispa session running" and "no analyzer running" are fine: there was nothing to stop.
+2. Remove the old copy. If you installed it with cargo:
+
+   ```bash
+   cargo uninstall chispa
+   ```
+
+   Then delete any other copy that `which -a chispa` lists.
+3. Install it with Homebrew:
+
+   ```bash
+   brew install JashDev/tap/chispa
+   ```
+4. In a new terminal, check that only Homebrew's copy is left:
+
+   ```bash
+   which -a chispa
+   chispa --version
+   ```
+
+If an agent uses `chispa mcp`, restart its session: the server that is already running is the old
+binary.
+
+Your settings (`~/.config/chispa/config.toml` and each repo's `chispa.toml`) stay as they are. The
+first `chispa check` takes longer while the analyzer warms up and, coming from a version before
+0.3.0, the first launch does a full native build.
 
 ## Use
 
