@@ -50,7 +50,7 @@ Run the app
   chispa status | down             session state · stop the session and free its device
 
 Check
-  chispa check [--all] [--no-tests] [--no-analyze] [--stop]
+  chispa check [--all] [--base [ref]] [--no-tests] [--no-analyze] [--stop]
                                    guardrails, warm analyzer and only the affected tests
   chispa check --changed <list> [--also-tests <list>] [--require-config]
                                    scoped: files changed since the caller's full gate
@@ -581,10 +581,15 @@ fn check_cmd(repo: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
     }
     let mut changed: Option<PathBuf> = None;
     let mut extra: Option<PathBuf> = None;
-    let mut it = args.iter();
+    let mut base: Option<String> = None;
+    let mut it = args.iter().peekable();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--all" | "--no-tests" | "--no-analyze" | "--require-config" => {}
+            "--base" => {
+                let next = it.next_if(|n| !n.starts_with("--")).cloned();
+                base = Some(next.unwrap_or_default());
+            }
             "--changed" => changed = it.next().map(PathBuf::from),
             "--also-tests" => extra = it.next().map(PathBuf::from),
             _ => return Err(format!("unknown option: {a}")),
@@ -597,6 +602,7 @@ fn check_cmd(repo: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
             tests: !args.iter().any(|a| a == "--no-tests"),
             analyze: !args.iter().any(|a| a == "--no-analyze"),
             scope: None,
+            base,
         };
         return if check::run(repo, cfg, &o)? {
             Ok(())
@@ -628,6 +634,7 @@ fn check_cmd(repo: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
         tests: !args.iter().any(|a| a == "--no-tests"),
         analyze: !args.iter().any(|a| a == "--no-analyze"),
         scope: Some(scope),
+        base: None,
     };
     match check::run(repo, cfg, &o) {
         Ok(true) => {

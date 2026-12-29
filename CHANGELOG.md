@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.1
+
+- `chispa check` no longer needs a previous run: without one on the branch (or with `--base [ref]`)
+  it compares with the base branch (`origin/main`, `main`, ... or `base_branch`): what the branch
+  changed since the merge base plus uncommitted and untracked files, traced to their tests. The base
+  is trusted to be green; a changed `pubspec.lock`, test config or test fixture runs everything.
+- Test shards by memory, like repos that shard by hand (>= 30 GB: 6, >= 22 GB: 4, >= 14 GB: 2,
+  less: 1); `test_shards` forces a number.
+- Compile cache: an empty test build dir (a new shard, a fresh clone) is seeded with a compiled
+  kernel of the project (another shard, `build/test_cache`, or the copy chispa keeps in its cache
+  for every clone), so it compiles incrementally instead of from zero (minutes on a large app).
+
 ## 0.3.0
 
 Built for coding agents.
