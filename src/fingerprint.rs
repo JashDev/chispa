@@ -31,7 +31,9 @@ pub struct Fingerprint {
     pub files: usize,
 }
 
-pub fn native(repo: &Path, platform: Platform, extra: &[String]) -> Fingerprint {
+/// `args` are the `flutter run` arguments: a flavor or a define can change the native build, so a
+/// binary is only reused for the same ones.
+pub fn native(repo: &Path, platform: Platform, extra: &[String], args: &[String]) -> Fingerprint {
     let dir = platform.native_dir();
     let mut files = git_files(repo, dir).unwrap_or_else(|| {
         let mut v = Vec::new();
@@ -48,6 +50,10 @@ pub fn native(repo: &Path, platform: Platform, extra: &[String]) -> Fingerprint 
     files.sort();
     files.dedup();
     let mut h = Sha256::new();
+    for a in args {
+        h.update(a.as_bytes());
+        h.update([0]);
+    }
     for f in &files {
         let rel = f.strip_prefix(repo).unwrap_or(f);
         h.update(rel.to_string_lossy().as_bytes());
@@ -128,33 +134,33 @@ mod tests {
     #[test]
     fn changes_with_its_own_platform_only() {
         let d = project();
-        let ios = native(d.path(), Platform::Simulator, &[]).hash;
-        let and = native(d.path(), Platform::Android, &[]).hash;
+        let ios = native(d.path(), Platform::Simulator, &[], &[]).hash;
+        let and = native(d.path(), Platform::Android, &[], &[]).hash;
         fs::write(d.path().join("android/app/build.gradle"), "gradle 2").unwrap();
-        assert_eq!(native(d.path(), Platform::Simulator, &[]).hash, ios);
-        assert_ne!(native(d.path(), Platform::Android, &[]).hash, and);
+        assert_eq!(native(d.path(), Platform::Simulator, &[], &[]).hash, ios);
+        assert_ne!(native(d.path(), Platform::Android, &[], &[]).hash, and);
         fs::write(d.path().join("pubspec.lock"), "b").unwrap();
-        assert_ne!(native(d.path(), Platform::Simulator, &[]).hash, ios);
+        assert_ne!(native(d.path(), Platform::Simulator, &[], &[]).hash, ios);
     }
 
     #[test]
     fn generated_files_and_build_dirs_do_not_count() {
         let d = project();
-        let before = native(d.path(), Platform::Simulator, &[]).hash;
+        let before = native(d.path(), Platform::Simulator, &[], &[]).hash;
         fs::write(d.path().join("ios/Runner/GeneratedPluginRegistrant.m"), "x").unwrap();
         fs::create_dir_all(d.path().join("ios/Pods")).unwrap();
         fs::write(d.path().join("ios/Pods/x"), "x").unwrap();
-        assert_eq!(native(d.path(), Platform::Simulator, &[]).hash, before);
+        assert_eq!(native(d.path(), Platform::Simulator, &[], &[]).hash, before);
     }
 
     #[test]
     fn extra_files_count() {
         let d = project();
         fs::write(d.path().join("env.json"), "1").unwrap();
-        let a = native(d.path(), Platform::Simulator, &["env.json".into()]).hash;
+        let a = native(d.path(), Platform::Simulator, &["env.json".into()], &[]).hash;
         fs::write(d.path().join("env.json"), "2").unwrap();
         assert_ne!(
-            native(d.path(), Platform::Simulator, &["env.json".into()]).hash,
+            native(d.path(), Platform::Simulator, &["env.json".into()], &[]).hash,
             a
         );
     }
@@ -193,7 +199,7 @@ pub fn dart(repo: &Path, dirs: &[PathBuf], args: &[String]) -> String {
     hex(&h.finalize())[..16].to_string()
 }
 
-fn walk_dart(dir: &Path, out: &mut Vec<PathBuf>) {
+pub fn walk_dart(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(rd) = fs::read_dir(dir) else { return };
     for e in rd.flatten() {
         let p = e.path();

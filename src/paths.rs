@@ -24,7 +24,7 @@ pub fn cache_dir(repo: &Path) -> PathBuf {
     dir
 }
 
-fn cache_base() -> PathBuf {
+pub fn cache_base() -> PathBuf {
     let home = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()));
     if cfg!(target_os = "macos") {
         home.join("Library/Caches/chispa")

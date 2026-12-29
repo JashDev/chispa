@@ -23,6 +23,46 @@ Measured on a large production app (~14,000 Dart files, iOS simulator):
 | Edit a widget | manual reload | **~1 s**, automatic |
 | Switch branches | generate + manual restart | automatic |
 
+## For agents
+
+chispa is built to be driven by coding agents as much as by people. An agent edits a batch of files
+and then asks once, instead of a reload per save; every command answers with one JSON object.
+
+```bash
+chispa up --json        # start the app in the background on a free device; returns when it is up
+chispa apply --json     # after a batch of edits: generate, reload or restart, report
+chispa logs --since 42 --json
+chispa check --json     # guardrails, warm analyzer, affected tests
+chispa down --json
+```
+
+`chispa apply` answers, for example:
+
+```json
+{"applied": false, "step": "restart", "files": ["lib/main.dart"],
+ "app_errors": ["lib/main.dart:13:34: Error: Expected ';' after this."],
+ "diagnostics": [{"severity": "error", "file": "lib/main.dart", "line": 13, "message": "Expected to find ';'."}],
+ "generator": {"waited_secs": 5.8, "ok": true}, "total_secs": 8.2}
+```
+
+- **What changed** is found by content since the last apply (or the launch), so the agent does not
+  list files. Files with generated parts wait for chispa's `build_runner watch` first.
+- **Diagnostics** of the changed files come from the warm analyzer when it is running (`chispa check`
+  starts it).
+- **MCP server**: `chispa mcp` exposes `chispa_up`, `chispa_apply`, `chispa_check`, `chispa_logs`,
+  `chispa_status`, `chispa_restart` and `chispa_down`, each taking an optional `repo`. For Claude Code:
+
+  ```bash
+  claude mcp add chispa -- chispa mcp
+  ```
+- **Many agents, many clones.** Each session takes its device (a lock per device); when every booted
+  simulator is taken, chispa boots a free one. Cached native binaries are shared by every clone and
+  worktree with the same native fingerprint, so a new clone launches without building.
+- **Test state per branch**: `chispa check` compares each branch against its own last run.
+
+Measured on a 14,000-file app: `up` with a cached binary ~22 s; `apply` after editing a Riverpod
+provider ~7 s (code generation ~6 s of it); a compile error comes back with file, line and column.
+
 ## `chispa check`
 
 A fast check for the development loop: the repo's own guardrails, a warm analyzer and only the tests

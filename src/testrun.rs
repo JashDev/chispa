@@ -138,7 +138,22 @@ pub fn run_scoped(
 ) -> Result<Outcome, String> {
     let t0 = Instant::now();
     let test_dir = repo.join("test");
-    let state_file = cache.join("tests-state.json");
+    // One state per branch: switching back to a branch compares against its own last run, not
+    // against whatever branch ran last.
+    let branch = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .replace(['/', ' ', '\\'], "_")
+        })
+        .unwrap_or_else(|| "none".into());
+    let state_file = cache.join(format!("tests-state-{branch}.json"));
     let leaves = leaf_tests(&test_dir);
     let mut dirs = vec![repo.join("lib"), test_dir.clone()];
     dirs.extend(local_package_libs(repo));
@@ -219,7 +234,7 @@ pub fn run_scoped(
             .cloned()
             .collect()
     };
-    println!(
+    crate::say!(
         "🧪 tests: {} of {} test files affected{}",
         affected.len(),
         leaves.len(),
@@ -247,7 +262,7 @@ pub fn run_scoped(
     if affected.len() == leaves.len()
         && let Some(cmd) = cfg.test_full_command.as_deref().filter(|c| !c.trim().is_empty())
     {
-        println!("   every test is affected: running `{cmd}`");
+        crate::say!("   every test is affected: running `{cmd}`");
         let ok = std::process::Command::new("sh")
             .args(["-c", cmd])
             .current_dir(repo)
@@ -321,6 +336,9 @@ pub fn run_scoped(
     let (mut passed, mut skipped) = (0, 0);
     let mut failing_files = Vec::new();
     let compile_failed = per_file.contains_key("<compile>");
+    if let Some(c) = per_file.get("<compile>") {
+        failed.extend(c.failures.iter().cloned());
+    }
     for r in &rels {
         let st = per_file.get(r);
         // A file with no reported tests counts as green only if every shard compiled and finished.
@@ -454,7 +472,7 @@ fn run_shards(
                 if t.elapsed().as_secs() >= next {
                     next += 15;
                     let n = done_count.load(std::sync::atomic::Ordering::Relaxed);
-                    println!("   … {n} tests done ({:.0} s)", t.elapsed().as_secs_f64());
+                    crate::say!("   … {n} tests done ({:.0} s)", t.elapsed().as_secs_f64());
                 }
             }
         })
@@ -510,8 +528,10 @@ fn read_json(
                     // `loading …`: a compile error fails everything in this shard.
                     if result != "success" {
                         let msg = errors.get(&id).cloned().unwrap_or_default();
-                        println!("🔴 {name}\n{}", indent(&msg));
-                        map.entry("<compile>".into()).or_default().failed += 1;
+                        crate::say!("🔴 {name}\n{}", indent(&msg));
+                        let e = map.entry("<compile>".into()).or_default();
+                        e.failed += 1;
+                        e.failures.push(format!("{name}\n{}", indent(&msg)));
                     }
                     continue;
                 }

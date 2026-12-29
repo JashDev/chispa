@@ -168,22 +168,23 @@ fn parse_adb_devices(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// The first booted iOS simulator (macOS only).
-pub fn booted_simulator() -> Option<String> {
-    let out = Command::new("xcrun")
+/// Booted iOS simulators (macOS only).
+pub fn booted_simulators() -> Vec<String> {
+    let Ok(out) = Command::new("xcrun")
         .args(["simctl", "list", "devices", "booted", "-j"])
         .output()
-        .ok()?;
-    let v: Value = serde_json::from_slice(&out.stdout).ok()?;
+    else {
+        return vec![];
+    };
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
     v["devices"]
-        .as_object()?
-        .values()
+        .as_object()
+        .into_iter()
+        .flat_map(|o| o.values())
         .flat_map(|l| l.as_array().into_iter().flatten())
-        .find_map(|d| {
-            (d["state"] == "Booted")
-                .then(|| d["udid"].as_str().map(String::from))
-                .flatten()
-        })
+        .filter(|d| d["state"] == "Booted")
+        .filter_map(|d| d["udid"].as_str().map(String::from))
+        .collect()
 }
 
 /// Paired and reachable physical iPhones (cable or network), from `devicectl` (macOS only).
@@ -222,40 +223,69 @@ pub enum Want {
     Iphone,
 }
 
-/// Resolves device and platform: explicit `-d`, `--android`/`--iphone`, else the booted simulator,
-/// then the first Android, then the first iPhone.
-pub fn resolve(device: Option<String>, want: Want) -> Result<(String, Platform), String> {
+/// Resolves device and platform and takes the device for this session: explicit `-d` (fails if
+/// another live session holds it), `--android`/`--iphone`, else a free booted simulator, then a
+/// free Android device, then a free iPhone. When every booted simulator is taken, it boots a
+/// shut-down one, so parallel agents each get their own.
+pub fn resolve(
+    device: Option<String>,
+    want: Want,
+) -> Result<(String, Platform, crate::devices::Lock), String> {
+    use crate::devices::{boot_free_simulator, holder, try_lock};
     let androids = androids();
     if let Some(d) = device {
-        if androids.contains(&d) {
-            return Ok((d, Platform::Android));
-        }
-        let p = if iphones().contains(&d) {
+        let p = if androids.contains(&d) {
+            Platform::Android
+        } else if iphones().contains(&d) {
             Platform::Iphone
         } else {
             Platform::Simulator
         };
-        return Ok((d, p));
+        let lock = try_lock(&d).ok_or_else(|| {
+            format!(
+                "{d} is in use by another chispa session (pid {})",
+                holder(&d).unwrap_or(0)
+            )
+        })?;
+        return Ok((d, p, lock));
+    }
+    let mut busy = false;
+    if want == Want::Any {
+        for d in booted_simulators() {
+            match try_lock(&d) {
+                Some(l) => return Ok((d, Platform::Simulator, l)),
+                None => busy = true,
+            }
+        }
+    }
+    if want != Want::Iphone {
+        for d in androids {
+            match try_lock(&d) {
+                Some(l) => return Ok((d, Platform::Android, l)),
+                None => busy = true,
+            }
+        }
+    }
+    if want != Want::Android {
+        for d in iphones() {
+            match try_lock(&d) {
+                Some(l) => return Ok((d, Platform::Iphone, l)),
+                None => busy = true,
+            }
+        }
     }
     if want == Want::Any
-        && let Some(d) = booted_simulator()
+        && let Some(d) = boot_free_simulator()
     {
-        return Ok((d, Platform::Simulator));
+        crate::say!("📱 every booted device is taken: booted simulator {d}");
+        let lock = try_lock(&d).ok_or("could not take the simulator just booted")?;
+        return Ok((d, Platform::Simulator, lock));
     }
-    if want != Want::Iphone
-        && let Some(d) = androids.into_iter().next()
-    {
-        return Ok((d, Platform::Android));
-    }
-    if want != Want::Android
-        && let Some(d) = iphones().into_iter().next()
-    {
-        return Ok((d, Platform::Iphone));
-    }
-    Err(match want {
-        Want::Iphone => "no reachable iPhone: plug it in, unlocked, and accept «Trust»".into(),
-        Want::Android => "no Android device in `adb devices`".into(),
-        Want::Any => "no booted iOS simulator, Android device or iPhone; pass -d <id>".into(),
+    Err(match (want, busy) {
+        (_, true) => "every device is taken by other chispa sessions; boot another or pass -d <id>".into(),
+        (Want::Iphone, _) => "no reachable iPhone: plug it in, unlocked, and accept «Trust»".into(),
+        (Want::Android, _) => "no Android device in `adb devices`".into(),
+        (Want::Any, _) => "no booted iOS simulator, Android device or iPhone; pass -d <id>".into(),
     })
 }
 
