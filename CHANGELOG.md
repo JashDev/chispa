@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.3
+
+- Ctrl-C no longer hangs: `flutter run` runs in its own process group, the stop request waits 3 s at
+  most, and everything left in the group is killed (before, a `flutter run` already killed by the
+  terminal's SIGINT left chispa waiting 180 s for an answer, and its Dart workers orphaned). A second
+  Ctrl-C quits at once.
+
 ## 0.1.2
 
 - The post-launch restart over a cached binary only happens when the Dart side changed since the

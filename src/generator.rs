@@ -104,10 +104,7 @@ impl Generator {
     /// Stops the watch and its whole process tree.
     pub fn stop(&self) {
         if let Some(mut c) = self.child.lock().unwrap().take() {
-            let _ = Command::new("kill")
-                .args(["-TERM", &format!("-{}", c.id())])
-                .status();
-            let _ = c.wait();
+            crate::paths::kill_group(&mut c, Duration::from_secs(3));
         }
     }
 

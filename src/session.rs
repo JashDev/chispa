@@ -4,6 +4,7 @@
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
@@ -36,6 +37,9 @@ impl Session {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
+            // Its own process group: the terminal's Ctrl-C reaches only chispa, which then stops
+            // flutter cleanly and kills the workers it leaves behind.
+            .process_group(0)
             .spawn()
             .map_err(|e| format!("could not launch flutter run: {e}"))?;
         let stdout = child.stdout.take().unwrap();
@@ -118,6 +122,10 @@ impl Session {
     }
 
     fn rpc(&self, method: &str, params: Value) -> Result<Value, String> {
+        self.rpc_within(method, params, Duration::from_secs(180))
+    }
+
+    fn rpc_within(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = channel();
         self.state.0.lock().unwrap().pending.insert(id, tx);
@@ -128,8 +136,8 @@ impl Session {
                 .and_then(|_| w.flush())
                 .map_err(|e| e.to_string())?;
         }
-        rx.recv_timeout(Duration::from_secs(180))
-            .map_err(|_| format!("{method}: no answer in 180 s"))
+        rx.recv_timeout(timeout)
+            .map_err(|_| format!("{method}: no answer in {} s", timeout.as_secs()))
     }
 
     /// Hot reload (`full = false`) or restart (`true`). Returns the seconds it took.
@@ -157,11 +165,19 @@ impl Session {
         }
     }
 
+    /// Asks flutter to stop the app (3 s at most: flutter may already be gone), then kills its
+    /// whole process group. Never blocks for more than a few seconds.
     pub fn stop(&self) {
-        let app_id = self.state.0.lock().unwrap().app_id.clone();
-        if let Some(app_id) = app_id {
-            let _ = self.rpc("app.stop", json!({ "appId": app_id }));
+        let (app_id, alive) = {
+            let st = self.state.0.lock().unwrap();
+            (st.app_id.clone(), !st.stopped)
+        };
+        if let (Some(app_id), true) = (app_id, alive) {
+            let _ = self.rpc_within("app.stop", json!({ "appId": app_id }), Duration::from_secs(3));
         }
-        let _ = self.child.lock().unwrap().kill();
+        crate::paths::kill_group(&mut self.child.lock().unwrap(), Duration::from_secs(3));
+        let (lock, cv) = &*self.state;
+        lock.lock().unwrap().stopped = true;
+        cv.notify_all();
     }
 }

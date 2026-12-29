@@ -66,3 +66,26 @@ pub fn clone_into(src: &Path, dest_dir: &Path) -> bool {
         run(&["-R", "--reflink=auto"]) || run(&["-R"])
     }
 }
+
+/// Stops a child that leads its own process group, and everything in that group: SIGTERM, up to
+/// `grace` for it to exit, then SIGKILL to whatever is left (tools like `flutter run` leave worker
+/// processes behind when they die abruptly).
+pub fn kill_group(child: &mut std::process::Child, grace: std::time::Duration) {
+    let group = format!("-{}", child.id());
+    let signal = |sig: &str| {
+        let _ = std::process::Command::new("kill")
+            .args([sig, &group])
+            .stderr(std::process::Stdio::null())
+            .status();
+    };
+    signal("-TERM");
+    let t = std::time::Instant::now();
+    while t.elapsed() < grace {
+        if let Ok(Some(_)) = child.try_wait() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    signal("-KILL");
+    let _ = child.wait();
+}

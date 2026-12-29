@@ -196,8 +196,13 @@ fn run(args: &[String]) -> Result<(), String> {
     // process group, so the terminal's SIGINT never reaches them.
     {
         let (s, gens, sock) = (s.clone(), gens.clone(), paths::socket(&repo));
+        let stopping = std::sync::atomic::AtomicBool::new(false);
         let _ = ctrlc::set_handler(move || {
-            println!("\n🛑 stopping chispa…");
+            // A second Ctrl-C quits at once, whatever is still shutting down.
+            if stopping.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                std::process::exit(130);
+            }
+            println!("\n🛑 stopping chispa… (Ctrl-C again to quit now)");
             if let Some(g) = &gens {
                 g.stop();
             }
