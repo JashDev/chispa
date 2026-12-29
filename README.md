@@ -28,8 +28,9 @@ Measured on a large production app (~14,000 Dart files, iOS simulator):
 1. **Native fingerprint.** A hash of the platform folder (`ios/` or `android/`, honoring
    `.gitignore`), `pubspec.lock`, `.fvmrc` and any extra file you list. If a binary was built for
    that fingerprint, chispa reinstalls it with `flutter run --use-application-binary` and does a hot
-   restart so today's Dart code runs on it, only if the Dart files changed since the binary was built
-   (without that restart the binary runs the Dart code from when it was built). Otherwise it runs a full build and caches the binary, cloned (APFS/reflink)
+   restart so today's Dart code runs on it, only if the Dart files changed since the binary was built.
+   In that case the app launches paused and the restart is the first thing that runs, so the old
+   version never shows up. Otherwise it runs a full build and caches the binary, cloned (APFS/reflink)
    so it costs no extra disk. It keeps the last 3 per platform.
 2. **A live session.** One `flutter run --machine`, driven over JSON-RPC. Other terminals or agents
    use `chispa reload | restart | status | stop` through a Unix socket.

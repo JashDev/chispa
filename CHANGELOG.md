@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.4
+
+- When a cached binary has older Dart code, the app now launches paused (`--start-paused`); chispa
+  unsets the VM's pause-on-start flag over the VM service and restarts, so the first code that runs
+  is today's. Before, the old version ran for a moment and an app's login screen showed twice.
+
 ## 0.1.3
 
 - Ctrl-C no longer hangs: `flutter run` runs in its own process group, the stop request waits 3 s at

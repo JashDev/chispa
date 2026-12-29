@@ -17,6 +17,7 @@ mod paths;
 mod platform;
 mod session;
 mod tool;
+mod vm;
 mod watch;
 
 use config::Config;
@@ -158,8 +159,8 @@ fn run(args: &[String]) -> Result<(), String> {
     let dart_same = reuse.is_some()
         && std::fs::read_to_string(saved.join("dart.hash")).is_ok_and(|h| h.trim() == dart_now);
     if reuse.is_some() && !dart_same {
-        println!("⏳ Dart changed since this binary was built: chispa restarts the app once it is up.");
-        println!("   If the app asks for a login before the ✅ line, wait for it.");
+        println!("⏳ Dart changed since this binary was built: the app starts paused and runs");
+        println!("   today's code right after a restart, so the old version never shows up.");
     }
     let mut flutter_args = cfg.flutter_args.clone();
     let kind = match &reuse {
@@ -170,6 +171,9 @@ fn run(args: &[String]) -> Result<(), String> {
                 bin.display()
             );
             flutter_args.push(format!("--use-application-binary={}", bin.display()));
+            if !dart_same {
+                flutter_args.push("--start-paused".into());
+            }
             "launch-cached"
         }
         None => {
@@ -221,11 +225,24 @@ fn run(args: &[String]) -> Result<(), String> {
     platform.grant(&device, &cfg);
 
     if reuse.is_some() && !dart_same {
-        // The binary carries the Dart code from when it was built: a restart loads today's.
+        // The binary carries the Dart code from when it was built, and the app is paused before
+        // main(). Unset the pause flag (or later restarts would pause too), then restart: the
+        // first code that runs is today's.
+        let ws = s.state.0.lock().unwrap().ws_uri.clone();
+        let unpaused = ws.as_deref().map(|ws| {
+            vm::call(
+                ws,
+                "setFlag",
+                serde_json::json!({ "name": "pause_isolates_on_start", "value": "false" }),
+            )
+        });
         println!(
             "{}",
             control::step(&s, &cache, true, "load current Dart over the cached binary")
         );
+        if !matches!(unpaused, Some(Ok(_))) {
+            resume_paused(ws.as_deref());
+        }
         println!("✅ ready: the app runs the current code");
     } else if reuse.is_some() {
         println!("✅ ready: the cached binary already has the current Dart code (no restart)");
@@ -245,6 +262,22 @@ fn run(args: &[String]) -> Result<(), String> {
     }
     let _ = std::fs::remove_file(paths::socket(&repo));
     Ok(())
+}
+
+/// Fallback when the pause flag could not be unset: resume every isolate paused at start.
+fn resume_paused(ws: Option<&str>) {
+    let Some(ws) = ws else { return };
+    let Ok(v) = vm::call(ws, "getVM", serde_json::json!({})) else {
+        return;
+    };
+    for iso in v["isolates"].as_array().into_iter().flatten() {
+        let id = iso["id"].as_str().unwrap_or_default();
+        let paused = vm::call(ws, "getIsolate", serde_json::json!({ "isolateId": id }))
+            .is_ok_and(|i| i["pauseEvent"]["kind"] == "PauseStart");
+        if paused {
+            let _ = vm::call(ws, "resume", serde_json::json!({ "isolateId": id }));
+        }
+    }
 }
 
 fn show_fingerprint(repo: &Path, cfg: &Config, platform: Platform) -> Result<(), String> {
