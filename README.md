@@ -48,6 +48,20 @@ that can see your change. The repo's full gate (CI, a pre-push hook) stays what 
   or a non-Dart file under `test/` reruns everything.
 - `--all` runs every test, `--no-tests` / `--no-analyze` skip a part.
 
+
+### Scoped check, for a gate that already ran the full suite
+
+`chispa check --changed <list> [--also-tests <list>] [--require-config]` checks only what changed
+since the caller's own reference point (for example, its last full `make check`): the guardrails,
+the analyzer, the tests that depend on the files in `<list>` and the test files in `--also-tests`
+(the ones that were red there). The lists hold repo-relative paths, one per line, and must be
+existing `.dart` files. The saved state is neither read nor written.
+
+The last line is the answer: `chispa-check: green` (exit 0) or `chispa-check: red` (exit 1). When
+it cannot answer (no config with `--require-config`, a non-Dart or deleted file in the list, the
+analyzer failed to start) it prints `chispa-check: cannot` and exits 3, so the caller runs its full
+gate instead.
+
 ## How it works
 
 1. **Native fingerprint.** A hash of the platform folder (`ios/` or `android/`, honoring

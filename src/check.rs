@@ -11,6 +11,9 @@ pub struct Options {
     pub all: bool,
     pub tests: bool,
     pub analyze: bool,
+    /// A scoped check (`--changed`): an infrastructure failure is an error, not a red row, so the
+    /// caller can fall back to its full gate instead of asking someone to fix a non-issue.
+    pub scope: Option<testrun::Scope>,
 }
 
 pub fn run(repo: &Path, cfg: &Config, o: &Options) -> Result<bool, String> {
@@ -55,7 +58,7 @@ pub fn run(repo: &Path, cfg: &Config, o: &Options) -> Result<bool, String> {
     }
 
     if o.tests {
-        let r = testrun::run(repo, cfg, &cache, o.all)?;
+        let r = testrun::run_scoped(repo, cfg, &cache, o.all, o.scope.as_ref())?;
         for f in &r.failed {
             println!("🔴 {f}");
         }
@@ -140,6 +143,7 @@ pub fn run(repo: &Path, cfg: &Config, o: &Options) -> Result<bool, String> {
                     ),
                 ));
             }
+            Err(e) if o.scope.is_some() => return Err(format!("analyzer: {e}")),
             Err(e) => rows.push(("analyze".into(), false, e)),
         }
     }

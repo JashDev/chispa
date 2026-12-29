@@ -37,6 +37,8 @@ const USAGE: &str = "chispa — a hot debug loop for Flutter
   chispa fingerprint [--android|--iphone]   (native fingerprint and whether a binary is cached)
   chispa adopt [--android|--iphone]         (caches the debug binary in build/ for the current fingerprint)
   chispa check [--all] [--no-tests] [--no-analyze] [--stop]
+  chispa check --changed <list> [--also-tests <list>] [--require-config]
+                                            (scoped: files changed since the caller's full gate)
                                             (guardrails, warm analyzer and only the affected tests)
   chispa log                                (summary of measured cycles)
   chispa init                               (writes a commented chispa.toml)
@@ -303,20 +305,62 @@ fn check_cmd(repo: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
         );
         return Ok(());
     }
-    for a in args {
-        if !matches!(a.as_str(), "--all" | "--no-tests" | "--no-analyze") {
-            return Err(format!("unknown option: {a}"));
+    let mut changed: Option<PathBuf> = None;
+    let mut extra: Option<PathBuf> = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--all" | "--no-tests" | "--no-analyze" | "--require-config" => {}
+            "--changed" => changed = it.next().map(PathBuf::from),
+            "--also-tests" => extra = it.next().map(PathBuf::from),
+            _ => return Err(format!("unknown option: {a}")),
         }
     }
+    let scoped = changed.is_some() || extra.is_some();
+    if !scoped {
+        let o = check::Options {
+            all: args.iter().any(|a| a == "--all"),
+            tests: !args.iter().any(|a| a == "--no-tests"),
+            analyze: !args.iter().any(|a| a == "--no-analyze"),
+            scope: None,
+        };
+        return if check::run(repo, cfg, &o)? {
+            Ok(())
+        } else {
+            Err("check failed".into())
+        };
+    }
+    // A scoped check is a contract with a caller (a gate that ran the full suite earlier): the last
+    // line says `chispa-check: green` or `chispa-check: red`, exit 0 or 1. Anything that keeps it
+    // from answering exits 3 without that line, and the caller runs its full gate instead.
+    let cannot = |e: String| -> ! {
+        eprintln!("🔴 {e}");
+        println!("chispa-check: cannot");
+        std::process::exit(3)
+    };
+    if args.iter().any(|a| a == "--require-config") && !config::found(repo) {
+        cannot("no chispa config for this repo (--require-config)".into());
+    }
+    let Some(changed) = changed else {
+        cannot("--also-tests needs --changed".into())
+    };
+    let scope = testrun::Scope::from_files(repo, &changed, extra.as_deref()).unwrap_or_else(|e| cannot(e));
     let o = check::Options {
-        all: args.iter().any(|a| a == "--all"),
+        all: false,
         tests: !args.iter().any(|a| a == "--no-tests"),
         analyze: !args.iter().any(|a| a == "--no-analyze"),
+        scope: Some(scope),
     };
-    if check::run(repo, cfg, &o)? {
-        Ok(())
-    } else {
-        Err("check failed".into())
+    match check::run(repo, cfg, &o) {
+        Ok(true) => {
+            println!("chispa-check: green");
+            Ok(())
+        }
+        Ok(false) => {
+            println!("chispa-check: red");
+            Err("check failed".into())
+        }
+        Err(e) => cannot(e),
     }
 }
 
