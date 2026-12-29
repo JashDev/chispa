@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.1
+
+- Ctrl-C (and SIGTERM/SIGHUP) now stops the `build_runner watch` processes and the app session; before, the watch survived in its own process group and blocked later `build_runner` runs.
+
 ## 0.1.0
 
 - `chispa run`: live `flutter run --machine` session, native fingerprint per platform and cached

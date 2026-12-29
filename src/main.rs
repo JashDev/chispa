@@ -183,6 +183,20 @@ fn run(args: &[String]) -> Result<(), String> {
     let mut flutter = tool::flutter(&repo, &cfg);
     flutter.current_dir(&repo);
     let s = session::Session::spawn(flutter, &device, &flutter_args)?;
+    // Ctrl-C (or a SIGTERM/SIGHUP) must not leave orphans: the generators run in their own
+    // process group, so the terminal's SIGINT never reaches them.
+    {
+        let (s, gens, sock) = (s.clone(), gens.clone(), paths::socket(&repo));
+        let _ = ctrlc::set_handler(move || {
+            println!("\n🛑 stopping chispa…");
+            if let Some(g) = &gens {
+                g.stop();
+            }
+            s.stop();
+            let _ = std::fs::remove_file(&sock);
+            std::process::exit(130);
+        });
+    }
     control::serve(paths::socket(&repo), cache.clone(), s.clone())?;
     if !s.wait_started(Duration::from_secs(1800)) {
         return Err("the app never started (see the output above)".into());
