@@ -1,0 +1,68 @@
+name: Release
+
+# Pushing a tag `vX.Y.Z` builds chispa for macOS (universal: Apple Silicon + Intel) and Linux
+# (x86_64 and arm64) and publishes them as a GitHub release with their SHA-256 sums.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+          mkdir dist
+          lipo -create -output dist/chispa \
+            target/aarch64-apple-darwin/release/chispa target/x86_64-apple-darwin/release/chispa
+          ./dist/chispa --version
+          tar -C dist -czf "chispa-${GITHUB_REF_NAME}-macos-universal.tar.gz" chispa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: chispa-*.tar.gz
+
+  linux:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          cargo build --release --locked
+          ./target/release/chispa --version
+          tar -C target/release -czf "chispa-${GITHUB_REF_NAME}-linux-${{ matrix.arch }}.tar.gz" chispa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.arch }}
+          path: chispa-*.tar.gz
+
+  release:
+    needs: [macos, linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - run: sha256sum chispa-*.tar.gz > SHA256SUMS
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" chispa-*.tar.gz SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --title "chispa $GITHUB_REF_NAME" \
+            --notes "See CHANGELOG.md. Install: \`brew install JashDev/tap/chispa\`, or download the archive for your platform."
