@@ -81,7 +81,7 @@ Or download the archive for your platform from [Releases](https://github.com/Jas
 (macOS universal, Linux x86_64 and arm64) and put `chispa` on your PATH:
 
 ```bash
-curl -fsSL https://github.com/JashDev/chispa/releases/latest/download/chispa-v0.2.0-macos-universal.tar.gz | tar -xz
+curl -fsSL https://github.com/JashDev/chispa/releases/download/v0.2.0/chispa-v0.2.0-macos-universal.tar.gz | tar -xz
 ```
 
 From source: `cargo install --git https://github.com/JashDev/chispa`.
