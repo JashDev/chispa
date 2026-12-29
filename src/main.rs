@@ -1,0 +1,291 @@
+//! chispa: a hot debug loop for Flutter apps.
+//!
+//! - Keeps one `flutter run --machine` session alive and drives it over JSON-RPC.
+//! - When native code did not change (a fingerprint of `ios/` or `android/`, `pubspec.lock`…), it
+//!   reinstalls the binary built before instead of going through Xcode or Gradle.
+//! - On save it picks hot reload or hot restart (enum values, static fields, top-level variables
+//!   and `main` need a restart), waiting for `build_runner` when the file has generated parts.
+//! - Records every cycle so the gain is measured, not guessed.
+
+mod classify;
+mod config;
+mod control;
+mod cycles;
+mod fingerprint;
+mod generator;
+mod paths;
+mod platform;
+mod session;
+mod tool;
+mod watch;
+
+use config::Config;
+use platform::{Platform, Want};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Duration;
+
+const USAGE: &str = "chispa — a hot debug loop for Flutter
+
+  chispa run [-d <id>] [--android|--iphone] [--rebuild] [--no-watch] [--no-gen] [-- <flutter run args>]
+  chispa reload | restart | status | stop   (talks to the running session of this checkout)
+  chispa fingerprint [--android|--iphone]   (native fingerprint and whether a binary is cached)
+  chispa adopt [--android|--iphone]         (caches the debug binary in build/ for the current fingerprint)
+  chispa log                                (summary of measured cycles)
+  chispa init                               (writes a commented chispa.toml)
+  chispa config                             (shows the config in use and where it came from)
+
+Device: the booted iOS simulator; else the first Android device; else the first iPhone.
+Settings: chispa.toml in the repo, or [projects.\"<repo path>\"] in ~/.config/chispa/config.toml.";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let rest = args.get(1..).unwrap_or(&[]);
+    let r = match args.first().map(String::as_str) {
+        Some("run") => run(rest),
+        Some(c @ ("reload" | "restart" | "status" | "stop")) => paths::repo_root()
+            .and_then(|repo| control::send(&paths::socket(&repo), c))
+            .map(|r| println!("{r}")),
+        Some("fingerprint" | "huella") => {
+            with_config(|repo, cfg| show_fingerprint(repo, cfg, want_platform(rest)))
+        }
+        Some("adopt" | "adoptar") => with_config(|repo, cfg| adopt(repo, cfg, want_platform(rest))),
+        Some("log") => paths::repo_root().map(|repo| cycles::summary(&paths::cache_dir(&repo))),
+        Some("init") => init(),
+        Some("config") => with_config(|_, cfg| {
+            println!("{cfg:#?}");
+            Ok(())
+        }),
+        Some("-V" | "--version") => {
+            println!("chispa {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        _ => {
+            println!("{USAGE}");
+            Ok(())
+        }
+    };
+    match r {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("🔴 {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn with_config(f: impl FnOnce(&Path, &Config) -> Result<(), String>) -> Result<(), String> {
+    let repo = paths::repo_root()?;
+    let (cfg, from) = config::load(&repo)?;
+    println!("⚙️  {from}");
+    f(&repo, &cfg)
+}
+
+struct Options {
+    device: Option<String>,
+    want: Want,
+    rebuild: bool,
+    watch: bool,
+    generate: bool,
+    flutter_args: Option<Vec<String>>,
+}
+
+fn want_platform(args: &[String]) -> Platform {
+    if args.iter().any(|a| a == "--android") {
+        Platform::Android
+    } else if args.iter().any(|a| a == "--iphone") {
+        Platform::Iphone
+    } else {
+        Platform::Simulator
+    }
+}
+
+fn options(args: &[String]) -> Result<Options, String> {
+    let mut o = Options {
+        device: None,
+        want: Want::Any,
+        rebuild: false,
+        watch: true,
+        generate: true,
+        flutter_args: None,
+    };
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-d" => o.device = Some(it.next().cloned().ok_or("-d needs a device id")?),
+            "--android" => o.want = Want::Android,
+            "--iphone" => o.want = Want::Iphone,
+            "--rebuild" => o.rebuild = true,
+            "--no-watch" => o.watch = false,
+            "--no-gen" => o.generate = false,
+            "--" => o.flutter_args = Some(it.by_ref().cloned().collect()),
+            other => return Err(format!("unknown option: {other}\n\n{USAGE}")),
+        }
+    }
+    Ok(o)
+}
+
+/// `apps/<platform>-<fingerprint>`: one binary per platform and native state.
+fn cached_dir(cache: &Path, platform: Platform, hash: &str) -> PathBuf {
+    cache.join("apps").join(format!("{}-{hash}", platform.name()))
+}
+
+fn run(args: &[String]) -> Result<(), String> {
+    let o = options(args)?;
+    let repo = paths::repo_root()?;
+    let (mut cfg, from) = config::load(&repo)?;
+    if let Some(a) = o.flutter_args.clone() {
+        cfg.flutter_args = a;
+    }
+    println!("⚙️  {from}");
+    let cache = paths::cache_dir(&repo);
+    let (device, platform) = platform::resolve(o.device.clone(), o.want)?;
+    println!("📱 {device} ({})", platform.name());
+    platform.prepare(&device, &cfg);
+
+    let fp = fingerprint::native(&repo, platform, &cfg.fingerprint_extra);
+    let saved = cached_dir(&cache, platform, &fp.hash);
+    let binary = std::fs::read_dir(&saved).ok().and_then(|rd| {
+        rd.flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|e| e == platform.extension()))
+    });
+    let reuse = binary.filter(|_| !o.rebuild);
+
+    let mut flutter_args = cfg.flutter_args.clone();
+    let kind = match &reuse {
+        Some(bin) => {
+            println!(
+                "⚡ native unchanged (fingerprint {}): reinstalling {}",
+                fp.hash,
+                bin.display()
+            );
+            flutter_args.push(format!("--use-application-binary={}", bin.display()));
+            "launch-cached"
+        }
+        None => {
+            let why = if o.rebuild {
+                "--rebuild"
+            } else {
+                "no cached binary"
+            };
+            println!("🔨 native fingerprint {} ({why}): full build", fp.hash);
+            "launch-build"
+        }
+    };
+
+    // Generators start before the app: their first build runs in parallel with it.
+    let gens = if o.watch && o.generate {
+        generator::Generators::start(&repo, &cfg)
+    } else {
+        None
+    };
+    let mut flutter = tool::flutter(&repo, &cfg);
+    flutter.current_dir(&repo);
+    let s = session::Session::spawn(flutter, &device, &flutter_args)?;
+    control::serve(paths::socket(&repo), cache.clone(), s.clone())?;
+    if !s.wait_started(Duration::from_secs(1800)) {
+        return Err("the app never started (see the output above)".into());
+    }
+    let secs = s.t0.elapsed().as_secs_f64();
+    cycles::record(&cache, &format!("{kind}-{}", platform.name()), secs, &fp.hash);
+    println!("🚀 app up in {secs:.1} s ({kind}, {})", platform.name());
+    platform.grant(&device, &cfg);
+
+    if reuse.is_some() {
+        // The binary carries the Dart code from when it was built: a restart loads today's.
+        println!(
+            "{}",
+            control::step(&s, &cache, true, "load current Dart over the cached binary")
+        );
+    } else if let Some(built) = platform.built(&repo, cfg.flavor().as_deref()) {
+        save(&built, &saved, &cache, platform);
+    }
+
+    if o.watch {
+        let dirs = cfg.watch_dirs(&repo);
+        watch::watch(repo.clone(), dirs, cache.clone(), s.clone(), gens.clone());
+        println!("👀 watching .dart files and the branch: reload or restart on save");
+    }
+    println!("   from another terminal: chispa reload | restart | status | stop");
+    s.wait_stopped();
+    if let Some(g) = gens {
+        g.stop();
+    }
+    let _ = std::fs::remove_file(paths::socket(&repo));
+    Ok(())
+}
+
+fn show_fingerprint(repo: &Path, cfg: &Config, platform: Platform) -> Result<(), String> {
+    let fp = fingerprint::native(repo, platform, &cfg.fingerprint_extra);
+    let dir = cached_dir(&paths::cache_dir(repo), platform, &fp.hash);
+    let cached = if dir.is_dir() {
+        "✅ binary cached"
+    } else {
+        "no cached binary"
+    };
+    println!(
+        "{} · {} · {} files · {cached}",
+        platform.name(),
+        fp.hash,
+        fp.files
+    );
+    Ok(())
+}
+
+/// Caches the binary already in `build/` for the current fingerprint. Only right if it was built
+/// with the current native code: chispa cannot know, the caller asserts it.
+fn adopt(repo: &Path, cfg: &Config, platform: Platform) -> Result<(), String> {
+    let bin = platform
+        .built(repo, cfg.flavor().as_deref())
+        .ok_or("no debug binary in build/ for this platform")?;
+    let fp = fingerprint::native(repo, platform, &cfg.fingerprint_extra);
+    let cache = paths::cache_dir(repo);
+    save(&bin, &cached_dir(&cache, platform, &fp.hash), &cache, platform);
+    Ok(())
+}
+
+/// Keeps the binary (cloned, not copied, where the filesystem allows) and the 3 newest per platform.
+fn save(bin: &Path, dest: &Path, cache: &Path, platform: Platform) {
+    // An existing binary for this fingerprint is replaced whole (`cp -R` would nest it).
+    let _ = std::fs::remove_dir_all(dest);
+    let _ = std::fs::create_dir_all(dest);
+    let ok = paths::clone_into(bin, dest);
+    println!(
+        "{} binary at {}",
+        if ok {
+            "💾 cached"
+        } else {
+            "🔴 could not cache the"
+        },
+        dest.display()
+    );
+    let prefix = format!("{}-", platform.name());
+    let Ok(rd) = std::fs::read_dir(cache.join("apps")) else {
+        return;
+    };
+    let mut dirs: Vec<_> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(&prefix))
+        })
+        .collect();
+    dirs.sort_by_key(|p| std::cmp::Reverse(p.metadata().and_then(|m| m.modified()).ok()));
+    for old in dirs.iter().skip(3) {
+        let _ = std::fs::remove_dir_all(old);
+    }
+}
+
+fn init() -> Result<(), String> {
+    let repo = paths::repo_root()?;
+    let f = repo.join("chispa.toml");
+    if f.exists() {
+        return Err(format!("{} already exists", f.display()));
+    }
+    std::fs::write(&f, config::TEMPLATE).map_err(|e| e.to_string())?;
+    println!("✅ wrote {}", f.display());
+    Ok(())
+}

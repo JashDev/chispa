@@ -1,0 +1,22 @@
+[package]
+name = "chispa"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "A hot debug loop for Flutter: skips native rebuilds, regenerates code on save, and picks hot reload or restart"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/JashDev/chispa"
+keywords = ["flutter", "hot-reload", "build-runner", "dart", "cli"]
+categories = ["command-line-utilities", "development-tools"]
+exclude = [".github"]
+
+[dependencies]
+notify = "8"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+toml = "0.9"
+
+[dev-dependencies]
+tempfile = "3.27.0"

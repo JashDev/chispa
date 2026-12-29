@@ -1,0 +1,167 @@
+//! One `flutter run --machine` session: launched once and driven over JSON-RPC (stdin/stdout).
+//! Reload and restart are `app.restart` requests; the response says whether it applied.
+
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+pub struct State {
+    pub app_id: Option<String>,
+    pub ws_uri: Option<String>,
+    pub started: bool,
+    pub stopped: bool,
+    pending: HashMap<u64, Sender<Value>>,
+}
+
+pub struct Session {
+    stdin: Mutex<ChildStdin>,
+    child: Mutex<Child>,
+    pub state: Arc<(Mutex<State>, Condvar)>,
+    next_id: AtomicU64,
+    pub t0: Instant,
+}
+
+impl Session {
+    /// `cmd` is the flutter command (`flutter` or `fvm flutter`); `--machine -d <device>` is added.
+    pub fn spawn(mut cmd: Command, device: &str, args: &[String]) -> Result<Arc<Self>, String> {
+        let mut child = cmd
+            .args(["run", "--machine", "-d", device])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|e| format!("could not launch flutter run: {e}"))?;
+        let stdout = child.stdout.take().unwrap();
+        let s = Arc::new(Session {
+            stdin: Mutex::new(child.stdin.take().unwrap()),
+            child: Mutex::new(child),
+            state: Arc::new((Mutex::new(State::default()), Condvar::new())),
+            next_id: AtomicU64::new(1),
+            t0: Instant::now(),
+        });
+        let s2 = s.clone();
+        std::thread::spawn(move || s2.read(BufReader::new(stdout)));
+        Ok(s)
+    }
+
+    fn read(&self, out: impl BufRead) {
+        let (lock, cv) = &*self.state;
+        for line in out.lines().map_while(Result::ok) {
+            let Some(msgs) = line
+                .starts_with('[')
+                .then(|| serde_json::from_str::<Vec<Value>>(&line).ok())
+                .flatten()
+            else {
+                if !line.trim().is_empty() {
+                    println!("{line}");
+                }
+                continue;
+            };
+            let t = self.t0.elapsed().as_secs_f64();
+            for m in msgs {
+                let mut st = lock.lock().unwrap();
+                if let Some(id) = m.get("id").and_then(Value::as_u64) {
+                    if let Some(tx) = st.pending.remove(&id) {
+                        let _ = tx.send(m);
+                    }
+                    continue;
+                }
+                let p = &m["params"];
+                match m["event"].as_str().unwrap_or("") {
+                    "app.start" => st.app_id = p["appId"].as_str().map(String::from),
+                    "app.debugPort" => st.ws_uri = p["wsUri"].as_str().map(String::from),
+                    "app.started" => {
+                        st.started = true;
+                        cv.notify_all();
+                    }
+                    "app.stop" => {
+                        st.stopped = true;
+                        cv.notify_all();
+                    }
+                    "app.progress" => {
+                        if let Some(msg) = p["message"].as_str().filter(|m| !m.starts_with("Syncing")) {
+                            println!("⏱  {t:6.1}s  {msg}");
+                        }
+                    }
+                    "app.log" => println!("{}", p["log"].as_str().unwrap_or("")),
+                    _ => {}
+                }
+            }
+        }
+        let mut st = lock.lock().unwrap();
+        st.stopped = true;
+        cv.notify_all();
+    }
+
+    /// Waits for `app.started` (true) or for the process to die (false).
+    pub fn wait_started(&self, timeout: Duration) -> bool {
+        let (lock, cv) = &*self.state;
+        let st = lock.lock().unwrap();
+        let (st, _) = cv
+            .wait_timeout_while(st, timeout, |s| !s.started && !s.stopped)
+            .unwrap();
+        st.started
+    }
+
+    /// Waits until the app ends (`stop`, Ctrl-C, or it was closed).
+    pub fn wait_stopped(&self) {
+        let (lock, cv) = &*self.state;
+        let st = lock.lock().unwrap();
+        drop(cv.wait_while(st, |s| !s.stopped).unwrap());
+    }
+
+    fn rpc(&self, method: &str, params: Value) -> Result<Value, String> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = channel();
+        self.state.0.lock().unwrap().pending.insert(id, tx);
+        let msg = json!([{ "id": id, "method": method, "params": params }]);
+        {
+            let mut w = self.stdin.lock().unwrap();
+            writeln!(w, "{msg}")
+                .and_then(|_| w.flush())
+                .map_err(|e| e.to_string())?;
+        }
+        rx.recv_timeout(Duration::from_secs(180))
+            .map_err(|_| format!("{method}: no answer in 180 s"))
+    }
+
+    /// Hot reload (`full = false`) or restart (`true`). Returns the seconds it took.
+    pub fn restart(&self, full: bool, reason: &str) -> Result<f64, String> {
+        let app_id = self
+            .state
+            .0
+            .lock()
+            .unwrap()
+            .app_id
+            .clone()
+            .ok_or("the app has not started yet")?;
+        let t = Instant::now();
+        let r = self.rpc(
+            "app.restart",
+            json!({ "appId": app_id, "fullRestart": full, "pause": false, "reason": reason }),
+        )?;
+        let secs = t.elapsed().as_secs_f64();
+        if let Some(e) = r.get("error") {
+            return Err(e.to_string());
+        }
+        match r["result"]["code"].as_i64() {
+            Some(0) | None => Ok(secs),
+            _ => Err(r["result"]["message"].as_str().unwrap_or("rejected").to_string()),
+        }
+    }
+
+    pub fn stop(&self) {
+        let app_id = self.state.0.lock().unwrap().app_id.clone();
+        if let Some(app_id) = app_id {
+            let _ = self.rpc("app.stop", json!({ "appId": app_id }));
+        }
+        let _ = self.child.lock().unwrap().kill();
+    }
+}
