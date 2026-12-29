@@ -86,6 +86,13 @@ that can see your change. The repo's full gate (CI, a pre-push hook) stays what 
   (`.dart_tool/chispa/affected.dart`) so they compile once. Aggregator test files (that only import
   other tests) are skipped. A change to `pubspec.lock`, `pubspec.yaml`, a `flutter_test_config.dart`
   or a non-Dart file under `test/` reruns everything.
+- **No previous run needed.** Without one on the branch, chispa compares with the base branch
+  (`origin/main`, then `main`, ... or `base_branch`): what the branch changed plus uncommitted
+  files. `--base [ref]` forces it.
+- **Compile cache.** `flutter test` compiles everything the tests import; the first run in a build
+  dir compiles from zero. chispa seeds empty ones (new shards, fresh clones) with a compiled kernel
+  of the project and keeps one in its cache for every clone.
+- **Shards by memory**: 6 / 4 / 2 / 1 for >= 30 / 22 / 14 GB / less; `test_shards` forces a number.
 - `--all` runs every test, `--no-tests` / `--no-analyze` skip a part.
 
 

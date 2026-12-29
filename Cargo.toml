@@ -1,6 +1,6 @@
 [package]
 name = "chispa"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 rust-version = "1.88"
 description = "A hot debug loop for Flutter: skips native rebuilds, regenerates code on save, and picks hot reload or restart"

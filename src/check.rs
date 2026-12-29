@@ -86,7 +86,7 @@ pub fn run(repo: &Path, cfg: &Config, o: &Options) -> Result<bool, String> {
                 r.secs
             )
         } else if r.ran_files == 0 {
-            format!("nothing changed since the last green run · {:.1} s", r.secs)
+            format!("no test affected · {:.1} s", r.secs)
         } else {
             format!(
                 "{} files of {} · {} passed{}{} · {:.1} s",
