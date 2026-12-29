@@ -34,6 +34,18 @@ pub struct Config {
     /// After each successful generation of the root package, write `command`'s stdout to `file`
     /// with the build's start time as mtime (for repos whose `make generate` skips on a stamp).
     pub generate_stamp: Option<Stamp>,
+    /// `chispa check`: commands run first, through `sh -c` (the repo's own guardrails).
+    pub check_commands: Vec<String>,
+    /// `chispa check`: directories analyzed. Default: `lib` and `test`.
+    pub analyze: Vec<String>,
+    /// `chispa check`: lowest severity that fails: `error`, `warning` (default, like
+    /// `dart analyze`) or `info` (like `dart analyze --fatal-infos`).
+    pub analyze_fatal: Option<String>,
+    /// `chispa check`: parallel `flutter test` processes when many tests are affected. Default 1.
+    pub test_shards: Option<usize>,
+    /// `chispa check`: when every test is affected, run this (through `sh -c`) instead of chispa's
+    /// own runner, e.g. a repo script that shards with a pre-compiled kernel. Exit 0 = all green.
+    pub test_full_command: Option<String>,
     /// Override the Flutter command, e.g. `["fvm", "flutter"]`. Default: fvm when the repo has
     /// `.fvmrc` and fvm is installed, else `flutter`.
     pub flutter: Option<Vec<String>>,
@@ -123,6 +135,23 @@ impl Config {
             .collect()
     }
 
+    pub fn analyze_dirs(&self) -> Vec<String> {
+        if self.analyze.is_empty() {
+            vec!["lib".into(), "test".into()]
+        } else {
+            self.analyze.clone()
+        }
+    }
+
+    /// LSP severity at or below which a diagnostic fails the check (1 error, 2 warning, 3 info).
+    pub fn fatal_severity(&self) -> u64 {
+        match self.analyze_fatal.as_deref() {
+            Some("error") => 1,
+            Some("info") => 3,
+            _ => 2,
+        }
+    }
+
     pub fn watch_dirs(&self, repo: &Path) -> Vec<PathBuf> {
         let list = if self.watch.is_empty() {
             vec!["lib".into(), "packages".into()]
@@ -155,6 +184,13 @@ pub const TEMPLATE: &str = r#"# chispa.toml — every key is optional.
 
 # Directories watched for .dart changes (default: lib and packages).
 # watch = ["lib", "packages"]
+
+# chispa check: the repo's own guardrails, run first.
+# check_commands = ["make lint-custom"]
+# analyze = ["lib", "test"]
+# analyze_fatal = "info"        # error | warning (default) | info
+# test_shards = 4
+# test_full_command = "make test"   # used when every test is affected
 
 # Command overrides (default: fvm when .fvmrc exists and fvm is installed).
 # flutter = ["fvm", "flutter"]

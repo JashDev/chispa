@@ -7,15 +7,19 @@
 //!   and `main` need a restart), waiting for `build_runner` when the file has generated parts.
 //! - Records every cycle so the gain is measured, not guessed.
 
+mod analyzer;
+mod check;
 mod classify;
 mod config;
 mod control;
 mod cycles;
 mod fingerprint;
 mod generator;
+mod imports;
 mod paths;
 mod platform;
 mod session;
+mod testrun;
 mod tool;
 mod vm;
 mod watch;
@@ -32,6 +36,8 @@ const USAGE: &str = "chispa — a hot debug loop for Flutter
   chispa reload | restart | status | stop   (talks to the running session of this checkout)
   chispa fingerprint [--android|--iphone]   (native fingerprint and whether a binary is cached)
   chispa adopt [--android|--iphone]         (caches the debug binary in build/ for the current fingerprint)
+  chispa check [--all] [--no-tests] [--no-analyze] [--stop]
+                                            (guardrails, warm analyzer and only the affected tests)
   chispa log                                (summary of measured cycles)
   chispa init                               (writes a commented chispa.toml)
   chispa config                             (shows the config in use and where it came from)
@@ -51,6 +57,10 @@ fn main() -> ExitCode {
             with_config(|repo, cfg| show_fingerprint(repo, cfg, want_platform(rest)))
         }
         Some("adopt" | "adoptar") => with_config(|repo, cfg| adopt(repo, cfg, want_platform(rest))),
+        Some("check") => with_config(|repo, cfg| check_cmd(repo, cfg, rest)),
+        Some("analyzer-daemon") => paths::repo_root()
+            .and_then(|repo| config::load(&repo).map(|(c, _)| (repo, c)))
+            .and_then(|(repo, cfg)| analyzer::daemon(&repo, &cfg)),
         Some("log") => paths::repo_root().map(|repo| cycles::summary(&paths::cache_dir(&repo))),
         Some("init") => init(),
         Some("config") => with_config(|_, cfg| {
@@ -277,6 +287,36 @@ fn resume_paused(ws: Option<&str>) {
         if paused {
             let _ = vm::call(ws, "resume", serde_json::json!({ "isolateId": id }));
         }
+    }
+}
+
+fn check_cmd(repo: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
+    if args.iter().any(|a| a == "--stop") {
+        let stopped = analyzer::stop(repo);
+        println!(
+            "{}",
+            if stopped {
+                "🛑 analyzer stopped"
+            } else {
+                "no analyzer running"
+            }
+        );
+        return Ok(());
+    }
+    for a in args {
+        if !matches!(a.as_str(), "--all" | "--no-tests" | "--no-analyze") {
+            return Err(format!("unknown option: {a}"));
+        }
+    }
+    let o = check::Options {
+        all: args.iter().any(|a| a == "--all"),
+        tests: !args.iter().any(|a| a == "--no-tests"),
+        analyze: !args.iter().any(|a| a == "--no-analyze"),
+    };
+    if check::run(repo, cfg, &o)? {
+        Ok(())
+    } else {
+        Err("check failed".into())
     }
 }
 

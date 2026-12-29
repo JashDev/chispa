@@ -23,6 +23,31 @@ Measured on a large production app (~14,000 Dart files, iOS simulator):
 | Edit a widget | manual reload | **~1 s**, automatic |
 | Switch branches | generate + manual restart | automatic |
 
+## `chispa check`
+
+A fast check for the development loop: the repo's own guardrails, a warm analyzer and only the tests
+that can see your change. The repo's full gate (CI, a pre-push hook) stays what it is.
+
+| Measured on the same 14,000-file app | Full gate | `chispa check` |
+|---|---|---|
+| Static analysis after an edit | ~100–130 s (`dart analyze`) | **~0.4–1.5 s** (warm analyzer) |
+| Tests after editing an isolated file | ~190 s (all) | **~20 s** (2 test files) |
+| Tests after editing a file most of the app depends on | ~190 s | ~160 s (1,400 of 4,520 files) |
+| Nothing changed | ~200 s | **~6 s** |
+| Everything affected | ~205 s | ~215 s (delegated to the repo runner) |
+
+- **Warm analyzer.** The first `chispa check` starts a background daemon with `dart language-server`
+  (the analysis server IDEs use). It watches the files itself; later checks get the up-to-date
+  diagnostics in about a second. `chispa check --stop` stops it; it exits after 3 idle hours. It
+  uses as much memory as an IDE's analyzer.
+- **Affected tests.** chispa follows `import`/`export`/`part` (relative, the app's own `package:`
+  imports and path dependencies) from the files that changed since the last run to the test files
+  that depend on them, and reruns those plus whatever failed last time, in one generated entry
+  (`.dart_tool/chispa/affected.dart`) so they compile once. Aggregator test files (that only import
+  other tests) are skipped. A change to `pubspec.lock`, `pubspec.yaml`, a `flutter_test_config.dart`
+  or a non-Dart file under `test/` reruns everything.
+- `--all` runs every test, `--no-tests` / `--no-analyze` skip a part.
+
 ## How it works
 
 1. **Native fingerprint.** A hash of the platform folder (`ios/` or `android/`, honoring
@@ -91,6 +116,12 @@ fingerprint_extra = ["config/dev.json"]     # extra native inputs
 generator_packages = [".", "packages/core"] # packages that run their own build_runner
 watch = ["lib", "packages"]
 # flutter = ["fvm", "flutter"]
+
+# chispa check
+check_commands = ["make lint-custom"]       # the repo's guardrails, run first
+analyze_fatal = "info"                      # error | warning (default) | info
+test_shards = 4                             # parallel flutter test when many tests are affected
+test_full_command = "make test"             # used when every test is affected
 ```
 
 To configure a repo without adding a file to it, use `~/.config/chispa/config.toml`:
@@ -108,6 +139,9 @@ flutter_args = ["--flavor", "dev"]
 - Windows is not supported (Unix sockets and process groups).
 - The reload/restart classifier is a heuristic over changed lines, not a Dart parser. It errs on
   the side of restarting.
+- Affected tests follow imports only: a test that reads a file at runtime, or depends on global
+  state another test sets, may need `--all`. Only the test dir's root `flutter_test_config.dart` is
+  applied to the affected-tests entry.
 - A branch switch is automatic, not faster: regenerating many files costs what it costs.
 
 ## License

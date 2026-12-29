@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.0
+
+- `chispa check`: the repo's guardrails (`check_commands`), a warm analyzer and only the affected
+  tests, with one summary.
+  - Warm analyzer: a background daemon keeps `dart language-server` alive per checkout; after an
+    edit the whole project is re-analyzed in ~0.4–1.5 s instead of a cold `dart analyze` (~100 s on
+    a 14,000-file app). Same diagnostics as `dart analyze`. `analyze_fatal` sets the failing level.
+  - Affected tests: an import graph (relative, root and path-dependency `package:` imports) traces
+    files changed since the last run to the test files that depend on them; those plus the ones
+    that failed last time run through one generated entry (`.dart_tool/chispa/affected.dart`), with
+    the test dir's `flutter_test_config.dart` applied. Changes are size+mtime, confirmed by content.
+    `test_full_command` delegates full runs to the repo's own runner.
+- `chispa check --stop` stops the analyzer daemon; it also exits after 3 idle hours.
+
 ## 0.1.4
 
 - When a cached binary has older Dart code, the app now launches paused (`--start-paused`); chispa
