@@ -152,6 +152,15 @@ fn run(args: &[String]) -> Result<(), String> {
     });
     let reuse = binary.filter(|_| !o.rebuild);
 
+    // The Dart side before anything compiles: stored with a fresh binary, compared with a cached one.
+    let dirs = cfg.watch_dirs(&repo);
+    let dart_now = fingerprint::dart(&repo, &dirs, &cfg.flutter_args);
+    let dart_same = reuse.is_some()
+        && std::fs::read_to_string(saved.join("dart.hash")).is_ok_and(|h| h.trim() == dart_now);
+    if reuse.is_some() && !dart_same {
+        println!("⏳ Dart changed since this binary was built: chispa restarts the app once it is up.");
+        println!("   If the app asks for a login before the ✅ line, wait for it.");
+    }
     let mut flutter_args = cfg.flutter_args.clone();
     let kind = match &reuse {
         Some(bin) => {
@@ -206,18 +215,21 @@ fn run(args: &[String]) -> Result<(), String> {
     println!("🚀 app up in {secs:.1} s ({kind}, {})", platform.name());
     platform.grant(&device, &cfg);
 
-    if reuse.is_some() {
+    if reuse.is_some() && !dart_same {
         // The binary carries the Dart code from when it was built: a restart loads today's.
         println!(
             "{}",
             control::step(&s, &cache, true, "load current Dart over the cached binary")
         );
+        println!("✅ ready: the app runs the current code");
+    } else if reuse.is_some() {
+        println!("✅ ready: the cached binary already has the current Dart code (no restart)");
     } else if let Some(built) = platform.built(&repo, cfg.flavor().as_deref()) {
         save(&built, &saved, &cache, platform);
+        let _ = std::fs::write(saved.join("dart.hash"), &dart_now);
     }
 
     if o.watch {
-        let dirs = cfg.watch_dirs(&repo);
         watch::watch(repo.clone(), dirs, cache.clone(), s.clone(), gens.clone());
         println!("👀 watching .dart files and the branch: reload or restart on save");
     }
@@ -244,6 +256,15 @@ fn show_fingerprint(repo: &Path, cfg: &Config, platform: Platform) -> Result<(),
         fp.hash,
         fp.files
     );
+    let t = std::time::Instant::now();
+    let dart = fingerprint::dart(repo, &cfg.watch_dirs(repo), &cfg.flutter_args);
+    let same = std::fs::read_to_string(dir.join("dart.hash")).is_ok_and(|h| h.trim() == dart);
+    let verdict = if same {
+        "matches the cached binary (no restart on launch)"
+    } else {
+        "differs from the cached binary (restart on launch)"
+    };
+    println!("dart · {dart} · {verdict} · {:.2} s", t.elapsed().as_secs_f64());
     Ok(())
 }
 

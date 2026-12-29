@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.2
+
+- The post-launch restart over a cached binary only happens when the Dart side changed since the
+  binary was built (a size+mtime hash of the watched `.dart` files and the run arguments, ~0.25 s
+  on 14,000 files). Before, it always ran, and an app with a login screen asked for it twice. When
+  it does run, chispa says so up front and prints a ✅ line when the app is ready.
+- `chispa fingerprint` also shows the Dart hash and whether the next launch will restart.
+
 ## 0.1.1
 
 - Ctrl-C (and SIGTERM/SIGHUP) now stops the `build_runner watch` processes and the app session; before, the watch survived in its own process group and blocked later `build_runner` runs.

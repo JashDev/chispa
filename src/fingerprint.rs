@@ -159,3 +159,76 @@ mod tests {
         );
     }
 }
+
+/// A hash of the Dart side as `flutter run` would compile it: every `.dart` file under the
+/// watched dirs (generated ones included, by size and mtime), plus the run arguments
+/// (dart-defines are compiled in).
+/// Saved next to a cached binary; when it still matches, the binary already runs today's Dart and
+/// the post-launch restart (which would ask an app's login again) is skipped.
+pub fn dart(repo: &Path, dirs: &[PathBuf], args: &[String]) -> String {
+    let mut files = Vec::new();
+    for d in dirs {
+        walk_dart(d, &mut files);
+    }
+    files.sort();
+    let mut h = Sha256::new();
+    for a in args {
+        h.update(a.as_bytes());
+        h.update([0]);
+    }
+    // Size and modification time, not contents: ~14,000 files in well under a second. A checkout
+    // that rewrites a file with the same contents only costs one extra restart, never a stale app.
+    for f in &files {
+        h.update(f.strip_prefix(repo).unwrap_or(f).to_string_lossy().as_bytes());
+        if let Ok(m) = fs::metadata(f) {
+            let mtime = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+            h.update(m.len().to_le_bytes());
+            h.update(mtime.map(|d| d.as_nanos()).unwrap_or(0).to_le_bytes());
+        }
+        h.update([0]);
+    }
+    hex(&h.finalize())[..16].to_string()
+}
+
+fn walk_dart(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        let Ok(ft) = e.file_type() else { continue };
+        if ft.is_dir() {
+            let name = e.file_name();
+            if !matches!(
+                name.to_str(),
+                Some(".dart_tool" | "build" | ".git" | "ios" | "android")
+            ) {
+                walk_dart(&p, out);
+            }
+        } else if ft.is_file() && p.extension().is_some_and(|x| x == "dart") {
+            out.push(p);
+        }
+    }
+}
+
+#[cfg(test)]
+mod dart_tests {
+    use super::*;
+
+    #[test]
+    fn dart_hash_follows_content_and_args() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = d.path().join("lib");
+        fs::create_dir_all(&lib).unwrap();
+        fs::write(lib.join("a.dart"), "void main() {}").unwrap();
+        let dirs = vec![lib.clone()];
+        let a = dart(d.path(), &dirs, &[]);
+        assert_eq!(dart(d.path(), &dirs, &[]), a);
+        assert_ne!(dart(d.path(), &dirs, &["--dart-define=X=1".into()]), a);
+        fs::write(lib.join("a.dart"), "void main() { /* longer */ }").unwrap();
+        assert_ne!(dart(d.path(), &dirs, &[]), a);
+        fs::write(lib.join("b.dart"), "").unwrap();
+        assert_ne!(dart(d.path(), &dirs, &[]), a);
+    }
+}
